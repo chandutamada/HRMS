@@ -439,15 +439,8 @@ export class AuthService {
   }
 
   async changePassword(user: AuthenticatedUser, dto: ChangePasswordDto) {
-    const isHrOrAdmin =
-      user.isSuperAdmin ||
-      user.roles?.some((r: string) =>
-        ['HR_ADMIN', 'HR_MANAGER', 'SUPER_ADMIN'].includes(r),
-      );
-    if (!isHrOrAdmin) {
-      throw new ForbiddenException(
-        'Password change policy: Employee passwords are set and managed exclusively by HR Administration. Please contact your HR Manager to change or reset your password.',
-      );
+    if (dto.currentPassword === dto.newPassword) {
+      throw new BadRequestException('New password must be different from current password');
     }
 
     const userRecord = await this.prisma.user.findUnique({ where: { id: user.id } });

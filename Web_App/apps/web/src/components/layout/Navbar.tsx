@@ -11,13 +11,16 @@ import {
   User,
   Shield,
   CheckCircle2,
+  KeyRound,
 } from 'lucide-react';
+import ChangePasswordModal from '@/components/auth/ChangePasswordModal';
 
 export default function Navbar() {
   const { user, activeCompany, companies, switchCompany, logout } = useAuth();
   const [unreadCount, setUnreadCount] = useState(0);
   const [showCompanyMenu, setShowCompanyMenu] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
+  const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
 
   // Poll unread notifications count every 30 seconds
   useEffect(() => {
@@ -168,6 +171,16 @@ export default function Navbar() {
                 <p className="text-[10px] text-slate-500">{user?.employeeCode || 'Administrator'}</p>
               </div>
               <button
+                onClick={() => {
+                  setShowUserMenu(false);
+                  setShowChangePasswordModal(true);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 transition"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-slate-500" />
+                Change Password
+              </button>
+              <button
                 onClick={logout}
                 className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 transition"
               >
@@ -178,6 +191,12 @@ export default function Navbar() {
           )}
         </div>
       </div>
+
+      <ChangePasswordModal
+        isOpen={showChangePasswordModal}
+        onClose={() => setShowChangePasswordModal(false)}
+        userEmail={user?.email}
+      />
     </header>
   );
 }

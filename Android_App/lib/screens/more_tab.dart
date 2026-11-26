@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../services/api_service.dart';
+import '../widgets/change_password_dialog.dart';
 import 'login_screen.dart';
 import 'payslips_screen.dart';
 import 'profile_screen.dart';
@@ -214,6 +215,9 @@ class MoreTab extends StatelessWidget {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('Helpdesk feature available in HR web portal')),
                 );
+              }),
+              _buildMenuItem(Icons.lock_reset_outlined, 'Change Password', () {
+                ChangePasswordDialog.show(context);
               }),
               _buildMenuItem(Icons.settings_outlined, 'Settings', () {}),
 

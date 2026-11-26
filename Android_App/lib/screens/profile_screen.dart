@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../services/api_service.dart';
+import '../widgets/change_password_dialog.dart';
 import 'leave_tab.dart';
 import 'attendance_tab.dart';
 import 'payslips_screen.dart';
@@ -489,6 +490,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     'Payslips & Salary',
                     'Official monthly salary statements & PDF download',
                     () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PayslipsScreen())),
+                  ),
+                ]),
+                const SizedBox(height: 16),
+                _buildInfoSection('SECURITY & CREDENTIALS', [
+                  _buildNavTile(
+                    Icons.lock_reset_rounded,
+                    'Change Password',
+                    'Update your account login password securely',
+                    () => ChangePasswordDialog.show(context),
                   ),
                 ]),
               ],
