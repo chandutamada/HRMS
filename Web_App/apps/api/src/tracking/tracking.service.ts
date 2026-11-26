@@ -67,6 +67,28 @@ export class TrackingService {
   }
 
   /**
+   * Determine if the current time falls within official Lunch Break window (12:00 PM - 02:00 PM IST)
+   */
+  isLunchBreak(shift?: any, date = new Date()): boolean {
+    // Convert to Indian Standard Time (UTC+5:30)
+    const utc = date.getTime() + date.getTimezoneOffset() * 60000;
+    const istDate = new Date(utc + 3600000 * 5.5);
+
+    // Default lunch break is 12:00 PM to 02:00 PM (12:00 - 14:00)
+    const startStr = shift?.lunchStartTime || '12:00';
+    const endStr = shift?.lunchEndTime || '14:00';
+
+    const [startH, startM] = startStr.split(':').map((v: string) => parseInt(v, 10));
+    const [endH, endM] = endStr.split(':').map((v: string) => parseInt(v, 10));
+
+    const currentMinutes = istDate.getHours() * 60 + istDate.getMinutes();
+    const startMinutes = (startH || 12) * 60 + (startM || 0);
+    const endMinutes = (endH || 14) * 60 + (endM || 0);
+
+    return currentMinutes >= startMinutes && currentMinutes < endMinutes;
+  }
+
+  /**
    * Parse numeric timestamp (epoch ms) or ISO string to Date object
    */
   private parseTimestamp(val: number | string | undefined | null): Date {
@@ -193,9 +215,12 @@ export class TrackingService {
     });
 
     // 5. Geofence Breach Detection & HR Notification for On-Site Personnel
+    // Note: During Lunch Break (12:00 PM - 02:00 PM), stepping out is authorized and alerts are suppressed
+    const isLunch = this.isLunchBreak(employee?.shift);
     const isBreach =
       Boolean(employee?.officeLocation) &&
       isOfficeHours &&
+      !isLunch &&
       !isWithinGeofence &&
       (distanceToOfficeMeters || 0) > (employee?.officeLocation?.radiusMeters || 50);
 
@@ -312,6 +337,7 @@ export class TrackingService {
         employeeName: employee ? `${employee.firstName} ${employee.lastName}` : user.email,
         workLocationType: employee?.workLocationType || WorkLocationType.ON_SITE,
         isWithinOfficeHours: isOfficeHours,
+        isLunchBreak: isLunch,
         isWithinGeofence,
         distanceToOfficeMeters,
         officeName: employee?.officeLocation?.name || 'Superbee Aeronautics HQ',

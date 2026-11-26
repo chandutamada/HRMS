@@ -284,9 +284,10 @@ export class TrackingGateway
       }
       this.server.to('hr:live_tracking').emit('field-tracking', fieldTrackingPayload);
 
-      // If breach detected, fire dedicated event
+      // If breach detected during working hours outside lunch break, fire dedicated event
       if (
         result.meta?.isWithinOfficeHours &&
+        !result.meta?.isLunchBreak &&
         !result.meta?.isWithinGeofence &&
         (result.meta?.distanceToOfficeMeters ?? 0) > 50
       ) {

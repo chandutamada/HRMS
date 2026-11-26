@@ -180,27 +180,17 @@ class TrackingService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  /// 1. Native WakeLock Management (PARTIAL_WAKE_LOCK for background execution)
+  /// 1. Native WakeLock Management (Allows CPU to sleep between fixes to conserve battery)
   Future<void> _acquireNativeWakeLock() async {
-    try {
-      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-        await _nativeChannel.invokeMethod('acquireWakeLock');
-        debugPrint('[TrackingService] Acquired native PARTIAL_WAKE_LOCK.');
-      }
-    } catch (e) {
-      debugPrint('[TrackingService] Could not acquire native wake lock: $e');
-    }
+    // Intentionally no-op to allow CPU Doze mode and prevent battery drain
   }
 
   Future<void> _releaseNativeWakeLock() async {
     try {
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
         await _nativeChannel.invokeMethod('releaseWakeLock');
-        debugPrint('[TrackingService] Released native PARTIAL_WAKE_LOCK.');
       }
-    } catch (e) {
-      debugPrint('[TrackingService] Could not release native wake lock: $e');
-    }
+    } catch (_) {}
   }
 
   /// Request permissions: Fine location, Background location, Activity Recognition, & Battery Exemption
@@ -364,27 +354,27 @@ class TrackingService extends ChangeNotifier {
       _onNewPosition(initialPos);
     } catch (_) {}
 
-    // 4. Stream continuous GPS positions using Android foreground location service
+    // 4. Stream continuous GPS positions using power-optimized Android foreground service
     LocationSettings locationSettings;
     if (defaultTargetPlatform == TargetPlatform.android) {
       locationSettings = AndroidSettings(
-        accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 0, // 0m filter so our multi-trigger engine handles distance, time, and heading curves
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 15, // 15m filter while moving to filter micro-jitter and preserve battery
         forceLocationManager: false,
-        intervalDuration: const Duration(seconds: 2),
+        intervalDuration: const Duration(seconds: 20), // 20s interval while in motion
         foregroundNotificationConfig: const ForegroundNotificationConfig(
           notificationTitle: "HRMS Live Tracking Active",
           notificationText:
-              "High-accuracy background GPS tracking is active",
-          enableWakeLock: true,
+              "Power-optimized location tracking active",
+          enableWakeLock: false, // Let CPU sleep between GPS fixes to save battery
           notificationIcon:
               AndroidResource(name: 'ic_launcher', defType: 'mipmap'),
         ),
       );
     } else {
       locationSettings = const LocationSettings(
-        accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 0,
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 15,
       );
     }
 
@@ -515,11 +505,11 @@ class TrackingService extends ChangeNotifier {
       // Trigger 3: Heading/Bearing Change (>= 15 deg at speeds > 5 km/h for curves/turns)
       final isHeadingCurve = (headingDelta >= 15.0 && speedKmh > 5.0);
 
-      // Trigger 2: Distance displacement >= 10 meters
-      final isDisplacementMet = (displacementMeters >= 10.0);
+      // Trigger 2: Distance displacement >= 20 meters
+      final isDisplacementMet = (displacementMeters >= 20.0);
 
-      // Trigger 1: Max interval of 10 seconds while in motion
-      final isTimeIntervalMet = (elapsedSec >= 10.0);
+      // Trigger 1: Max interval of 20 seconds while in motion
+      final isTimeIntervalMet = (elapsedSec >= 20.0);
 
       if (isHeadingCurve) {
         shouldDispatch = true;
@@ -527,7 +517,7 @@ class TrackingService extends ChangeNotifier {
             '[TrackingEngine] Trigger 3 (Curve Turn): deltaHeading=${headingDelta.toStringAsFixed(1)}°, speed=${speedKmh.toStringAsFixed(1)}km/h');
       } else if (isDisplacementMet) {
         shouldDispatch = true;
-      } else if (isTimeIntervalMet && displacementMeters >= 5.0) {
+      } else if (isTimeIntervalMet && displacementMeters >= 10.0) {
         shouldDispatch = true;
       }
     }
@@ -883,31 +873,67 @@ class TrackingService extends ChangeNotifier {
     notifyListeners();
   }
 
+  int _consecutiveBreachCount = 0;
+
+  /// Check whether current time is within official Lunch Break window (12:00 PM to 02:00 PM)
+  static bool isLunchBreakWindow([DateTime? testTime]) {
+    final now = testTime ?? DateTime.now();
+    final currentMinutes = now.hour * 60 + now.minute;
+    const startMinutes = 12 * 60; // 12:00 PM
+    const endMinutes = 14 * 60;   // 02:00 PM
+    return currentMinutes >= startMinutes && currentMinutes < endMinutes;
+  }
+
   /// Office geofence monitor
   void startOfficeGeofenceMonitor(Map<String, dynamic>? office) {
     if (office == null) return;
     _monitoredOffice = office;
     _isOfficeGeofenceMonitoring = true;
     _isOfficeOutsideGeofence = false;
+    _consecutiveBreachCount = 0;
 
     _officeGeofenceCheckTimer?.cancel();
+    // Check boundary every 3 minutes (180s) to conserve battery while working inside office
     _officeGeofenceCheckTimer =
-        Timer.periodic(const Duration(seconds: 15), (_) async {
+        Timer.periodic(const Duration(minutes: 3), (_) async {
       await _evaluateOfficeGeofenceBoundary();
     });
-    _evaluateOfficeGeofenceBoundary();
+    // Settle delay before initial boundary check
+    Future.delayed(const Duration(seconds: 8), () {
+      if (_isOfficeGeofenceMonitoring) {
+        _evaluateOfficeGeofenceBoundary();
+      }
+    });
   }
 
   Future<void> _evaluateOfficeGeofenceBoundary() async {
     if (!_isOfficeGeofenceMonitoring || _monitoredOffice == null) return;
+
+    // 1. Check if within Lunch Break (12:00 PM - 02:00 PM)
+    if (isLunchBreakWindow()) {
+      debugPrint('[TrackingService] Within Lunch Break (12:00-14:00). Geofence breach alerts suppressed.');
+      if (_isOfficeOutsideGeofence && _state == TrackingState.tracking && _workLocationType == 'OFFICE_OUT_OF_GEOFENCE') {
+        // Stop active out-of-geofence tracking during lunch to preserve battery
+        await stopTracking();
+        _isOfficeOutsideGeofence = false;
+        _consecutiveBreachCount = 0;
+        notifyListeners();
+      }
+      return;
+    }
+
     try {
       final offLat = (_monitoredOffice!['latitude'] as num?)?.toDouble();
       final offLng = (_monitoredOffice!['longitude'] as num?)?.toDouble();
       final radius = (_monitoredOffice!['radius'] as num?)?.toDouble() ?? 50.0;
       if (offLat == null || offLng == null) return;
 
+      // Use medium accuracy for boundary check to avoid high-power satellite GPS drain indoors
       final pos = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.medium,
+          timeLimit: Duration(seconds: 15),
+        ),
       );
 
       final distance = Geolocator.distanceBetween(
@@ -917,21 +943,32 @@ class TrackingService extends ChangeNotifier {
         offLng,
       );
 
-      final threshold = radius + 10.0;
+      // 20m buffer beyond office radius to prevent false alarms from indoor GPS drift
+      final threshold = radius + 20.0;
 
       if (distance > threshold) {
-        if (!_isOfficeOutsideGeofence && _state != TrackingState.tracking) {
-          _isOfficeOutsideGeofence = true;
-          await startTracking(
-            workType: 'OFFICE_OUT_OF_GEOFENCE',
-            employmentType: 'FIELD',
-            forceOutOfGeofence: true,
-          );
-          notifyListeners();
+        _consecutiveBreachCount++;
+        // Require 2 consecutive checks outside (or distance > 120m) to confirm true exit vs indoor bounce
+        if (_consecutiveBreachCount >= 2 || distance > (radius + 70.0)) {
+          if (!_isOfficeOutsideGeofence && _state != TrackingState.tracking) {
+            _isOfficeOutsideGeofence = true;
+            debugPrint('[TrackingService] Office employee left geofence during work hours (${distance.toStringAsFixed(1)}m > ${threshold}m). Starting active location tracking & HR alert.');
+            await startTracking(
+              workType: 'OFFICE_OUT_OF_GEOFENCE',
+              employmentType: 'FIELD',
+              forceOutOfGeofence: true,
+            );
+            notifyListeners();
+          }
         }
       } else {
+        _consecutiveBreachCount = 0;
         if (_isOfficeOutsideGeofence) {
           _isOfficeOutsideGeofence = false;
+          debugPrint('[TrackingService] Office employee returned inside office perimeter. Stopping active tracking to save battery.');
+          if (_state == TrackingState.tracking && _workLocationType == 'OFFICE_OUT_OF_GEOFENCE') {
+            await stopTracking();
+          }
           notifyListeners();
         }
       }
@@ -943,6 +980,7 @@ class TrackingService extends ChangeNotifier {
   void stopOfficeGeofenceMonitor() {
     _isOfficeGeofenceMonitoring = false;
     _isOfficeOutsideGeofence = false;
+    _consecutiveBreachCount = 0;
     _monitoredOffice = null;
     _officeGeofenceCheckTimer?.cancel();
     _officeGeofenceCheckTimer = null;

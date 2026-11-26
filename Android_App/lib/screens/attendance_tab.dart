@@ -191,16 +191,13 @@ class _AttendanceTabState extends State<AttendanceTab> {
         final empType = (data['employmentType'] ?? (isField ? 'FIELD' : 'OFFICE')).toString().toUpperCase();
         if (eventType == 'CHECK_IN') {
           if (empType == 'FIELD') {
-            final empCode = widget.userData['employee']?['employeeCode'] ?? widget.userData['employeeCode'] ?? 'EMP';
             TrackingService().startTracking(workType: 'FIELD', employmentType: 'FIELD');
-            TraccarService().startTracking(employeeCode: empCode.toString());
           } else {
             TrackingService().startOfficeGeofenceMonitor(_todayStatus?['office']);
           }
         } else if (eventType == 'CHECK_OUT') {
           TrackingService().stopOfficeGeofenceMonitor();
           TrackingService().stopTracking();
-          TraccarService().stopTracking();
         }
 
         _showPunchFeedbackDialog(data, eventType, batteryLevel);

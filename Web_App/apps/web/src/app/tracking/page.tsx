@@ -103,6 +103,14 @@ export default function TrackingPage() {
   const [inspectingSession, setInspectingSession] = useState<any | null>(null);
   const [isLoadingSession, setIsLoadingSession] = useState(false);
 
+  // Live Geofence Breach Alert Banner
+  const [breachAlert, setBreachAlert] = useState<{
+    employeeName: string;
+    distanceMeters: number;
+    officeName: string;
+    timestamp: string;
+  } | null>(null);
+
   // Get JWT token for WebSocket auth
   const wsToken =
     typeof window !== 'undefined' ? localStorage.getItem('hrms_token') : null;
@@ -179,6 +187,17 @@ export default function TrackingPage() {
           ),
         };
       });
+    },
+    onGeofenceBreach: (payload) => {
+      const emp = data?.employees.find((e) => e.id === payload.employeeId);
+      const name = emp ? `${emp.firstName} ${emp.lastName}` : 'Office Employee';
+      setBreachAlert({
+        employeeName: name,
+        distanceMeters: Math.round(payload.distanceMeters || 0),
+        officeName: payload.officeName || 'Assigned Office',
+        timestamp: new Date().toLocaleTimeString(),
+      });
+      fetchTrackingData(true);
     },
   });
 
@@ -456,6 +475,34 @@ export default function TrackingPage() {
           </div>
         </div>
       </div>
+
+      {/* Geofence Breach Alert Banner */}
+      {breachAlert && (
+        <div className="flex items-center justify-between rounded-xl bg-rose-50 border border-rose-300 p-4 text-xs font-medium text-rose-900 shadow-md">
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-600 text-white shrink-0">
+              <AlertTriangle className="h-4 w-4" />
+            </div>
+            <div>
+              <p className="font-bold text-rose-950 flex items-center gap-2">
+                <span>🚨 GEOFENCE BREACH DETECTED</span>
+                <span className="text-[10px] bg-rose-200/80 text-rose-800 px-1.5 py-0.5 rounded font-mono font-semibold">
+                  {breachAlert.timestamp}
+                </span>
+              </p>
+              <p className="mt-0.5 text-rose-800">
+                <span className="font-semibold text-rose-950">{breachAlert.employeeName}</span> has stepped outside <span className="font-semibold text-rose-950">{breachAlert.officeName}</span> ({breachAlert.distanceMeters}m away) during working hours. Live telemetry tracking is active.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setBreachAlert(null)}
+            className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-200/60 hover:text-rose-900 transition"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* Success Notification */}
       {switchSuccessMessage && (
