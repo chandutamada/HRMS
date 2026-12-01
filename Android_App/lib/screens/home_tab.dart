@@ -601,12 +601,14 @@ class _HomeTabState extends State<HomeTab> {
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       drawer: AppDrawer(userData: widget.userData, currentRoute: 'Home'),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => _showHelpSupportModal(context),
-        backgroundColor: const Color(0xFF581C87),
-        elevation: 4,
-        child: const Icon(Icons.support_agent_rounded, color: Colors.white, size: 28),
-      ),
+      floatingActionButton: isCenturion
+          ? null
+          : FloatingActionButton(
+              onPressed: () => _showHelpSupportModal(context),
+              backgroundColor: const Color(0xFF581C87),
+              elevation: 4,
+              child: const Icon(Icons.support_agent_rounded, color: Colors.white, size: 28),
+            ),
       body: RefreshIndicator(
         onRefresh: _fetchHomeData,
         child: SingleChildScrollView(

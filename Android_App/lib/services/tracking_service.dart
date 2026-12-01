@@ -925,7 +925,10 @@ class TrackingService extends ChangeNotifier {
     try {
       final offLat = (_monitoredOffice!['latitude'] as num?)?.toDouble();
       final offLng = (_monitoredOffice!['longitude'] as num?)?.toDouble();
-      final radius = (_monitoredOffice!['radius'] as num?)?.toDouble() ?? 50.0;
+      final radius = (_monitoredOffice!['radiusMeters'] as num? ??
+                  _monitoredOffice!['radius'] as num?)
+              ?.toDouble() ??
+          50.0;
       if (offLat == null || offLng == null) return;
 
       // Use medium accuracy for boundary check to avoid high-power satellite GPS drain indoors

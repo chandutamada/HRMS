@@ -9,6 +9,7 @@ import 'profile_screen.dart';
 import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../services/location_service.dart';
+import '../services/tracking_service.dart';
 
 class MainNavigationScreen extends StatefulWidget {
   final Map<String, dynamic> userData;
@@ -62,16 +63,20 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   }
 
   void _startLiveLocationBroadcasting() {
-    // Initial device GPS ping
+    // Initial device GPS ping on launch
     _pingLiveLocation();
 
-    // Broadcast device GPS coordinates every 20 seconds while app is active
-    _liveLocationTimer = Timer.periodic(const Duration(seconds: 20), (_) {
-      _pingLiveLocation();
+    // Low-frequency foreground ping (2 mins) only when TrackingService is not already managing GPS
+    _liveLocationTimer = Timer.periodic(const Duration(minutes: 2), (_) {
+      if (!TrackingService().isTracking &&
+          !TrackingService().isOfficeGeofenceMonitoring) {
+        _pingLiveLocation();
+      }
     });
   }
 
   Future<void> _pingLiveLocation() async {
+    if (TrackingService().isTracking) return;
     try {
       final locResult = await LocationService.getCurrentLocation();
       if (locResult.success && locResult.position != null) {
