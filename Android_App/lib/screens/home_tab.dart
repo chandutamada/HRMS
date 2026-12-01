@@ -4,16 +4,17 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:battery_plus/battery_plus.dart';
 import 'package:geolocator/geolocator.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../services/location_service.dart';
 import '../services/tracking_service.dart';
-import '../services/traccar_service.dart';
 import '../widgets/app_drawer.dart';
 import '../widgets/face_capture_dialog.dart';
 import 'my_calendar_screen.dart';
 import 'leave_attendance_hub_screen.dart';
 import 'profile_screen.dart';
 import 'attendance_regularisation_screen.dart';
+import 'attendance_tab.dart';
 import 'leave_tab.dart';
 import 'circulars_screen.dart';
 import 'notifications_screen.dart';
@@ -100,16 +101,20 @@ class _HomeTabState extends State<HomeTab> {
       }
     } catch (_) {}
 
-    // Fetch real leave count
-    try {
-      final leaveRes = await ApiService().dio.get('/leave/applications/my');
-      if (mounted) {
-        final list = (leaveRes.data['data'] ?? leaveRes.data) as List<dynamic>? ?? [];
-        setState(() {
-          _leaveCount = list.length;
-        });
-      }
-    } catch (_) {}
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
+
+    // Fetch real leave count (skip for Centurion Admission Staff)
+    if (!isCenturion) {
+      try {
+        final leaveRes = await ApiService().dio.get('/leave/applications/my');
+        if (mounted) {
+          final list = (leaveRes.data['data'] ?? leaveRes.data) as List<dynamic>? ?? [];
+          setState(() {
+            _leaveCount = list.length;
+          });
+        }
+      } catch (_) {}
+    }
 
     // Fetch real circulars count
     try {
@@ -122,8 +127,15 @@ class _HomeTabState extends State<HomeTab> {
       }
     } catch (_) {}
 
-    // Fetch dynamic celebrations (real HR posts & birthdays)
-    _fetchCelebrations();
+    // Fetch dynamic celebrations (skip for Centurion Admission Staff)
+    if (!isCenturion) {
+      _fetchCelebrations();
+    } else if (mounted) {
+      setState(() {
+        _celebrations = [];
+        _isLoadingCelebrations = false;
+      });
+    }
 
     // Ping real phone GPS to backend so HR webpage receives accurate live location immediately
     try {
@@ -568,6 +580,7 @@ class _HomeTabState extends State<HomeTab> {
 
   @override
   Widget build(BuildContext context) {
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
     final employee = widget.userData['employee'] as Map<String, dynamic>? ?? {};
     final fullName = employee['fullName'] ?? employee['firstName'] ?? widget.userData['email']?.toString().split('@')[0] ?? 'Employee';
     final firstName = fullName.toString().split(' ')[0];
@@ -887,30 +900,45 @@ class _HomeTabState extends State<HomeTab> {
                           );
                         },
                       ),
-                      _buildQuickActionCard(
-                        title: 'Apply Leave',
-                        icon: Icons.edit_note_rounded,
-                        iconColor: const Color(0xFFD97706),
-                        bgColor: const Color(0xFFFEF3C7),
-                        onTap: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => LeaveTab(userData: widget.userData)),
-                          );
-                        },
-                      ),
-                      _buildQuickActionCard(
-                        title: 'Attendance Regularisation',
-                        icon: Icons.access_time_rounded,
-                        iconColor: const Color(0xFF16A34A),
-                        bgColor: const Color(0xFFDCFCE7),
-                        onTap: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => AttendanceRegularisationScreen(userData: widget.userData)),
-                          );
-                        },
-                      ),
+                      if (!isCenturion)
+                        _buildQuickActionCard(
+                          title: 'Apply Leave',
+                          icon: Icons.edit_note_rounded,
+                          iconColor: const Color(0xFFD97706),
+                          bgColor: const Color(0xFFFEF3C7),
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => LeaveTab(userData: widget.userData)),
+                            );
+                          },
+                        ),
+                      if (!isCenturion)
+                        _buildQuickActionCard(
+                          title: 'Attendance Regularisation',
+                          icon: Icons.access_time_rounded,
+                          iconColor: const Color(0xFF16A34A),
+                          bgColor: const Color(0xFFDCFCE7),
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => AttendanceRegularisationScreen(userData: widget.userData)),
+                            );
+                          },
+                        )
+                      else
+                        _buildQuickActionCard(
+                          title: 'Punch Logs',
+                          icon: Icons.access_time_rounded,
+                          iconColor: const Color(0xFF16A34A),
+                          bgColor: const Color(0xFFDCFCE7),
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => AttendanceTab(userData: widget.userData)),
+                            );
+                          },
+                        ),
                       _buildQuickActionCard(
                         title: 'My Calendar',
                         icon: Icons.calendar_today_rounded,
@@ -949,57 +977,59 @@ class _HomeTabState extends State<HomeTab> {
 
                   Row(
                     children: [
-                      // Leave & Attendance with badge 13
-                      Expanded(
-                        child: InkWell(
-                          onTap: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => LeaveAttendanceHubScreen(userData: widget.userData)),
-                            );
-                          },
-                          borderRadius: BorderRadius.circular(16),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(color: const Color(0xFFE2E8F0)),
-                            ),
-                            child: Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFFFCE7F3),
-                                    borderRadius: BorderRadius.circular(10),
+                      // Leave & Attendance with badge (hidden for Centurion Admission Staff)
+                      if (!isCenturion) ...[
+                        Expanded(
+                          child: InkWell(
+                            onTap: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(builder: (_) => LeaveAttendanceHubScreen(userData: widget.userData)),
+                              );
+                            },
+                            borderRadius: BorderRadius.circular(16),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(color: const Color(0xFFE2E8F0)),
+                              ),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFFCE7F3),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: const Icon(Icons.assignment_rounded, color: Color(0xFFDB2777), size: 18),
                                   ),
-                                  child: const Icon(Icons.assignment_rounded, color: Color(0xFFDB2777), size: 18),
-                                ),
-                                const SizedBox(width: 10),
-                                const Expanded(
-                                  child: Text(
-                                    'Leave & Attendance',
-                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                  const SizedBox(width: 10),
+                                  const Expanded(
+                                    child: Text(
+                                      'Leave & Attendance',
+                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                    ),
                                   ),
-                                ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFFF3E8FF),
-                                    borderRadius: BorderRadius.circular(12),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFF3E8FF),
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      '$_leaveCount',
+                                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF7C3AED)),
+                                    ),
                                   ),
-                                  child: Text(
-                                    '$_leaveCount',
-                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF7C3AED)),
-                                  ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 12),
+                        const SizedBox(width: 12),
+                      ],
 
                       // Circulars Card
                       Expanded(
@@ -1058,118 +1088,119 @@ class _HomeTabState extends State<HomeTab> {
             ),
             const SizedBox(height: 24),
 
-            // CELEBRATIONS (Dynamic real-time feed & birthdays)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'CELEBRATIONS',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF64748B),
-                          letterSpacing: 0.5,
-                        ),
-                      ),
-                      InkWell(
-                        onTap: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => NotificationsScreen(userData: widget.userData),
-                            ),
-                          );
-                        },
-                        child: const Text(
-                          'View all',
-                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF7C3AED)),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-
-                  if (_isLoadingCelebrations && _celebrations.isEmpty)
-                    const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(20),
-                        child: SizedBox(
-                          width: 24,
-                          height: 24,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF7C3AED)),
-                        ),
-                      ),
-                    )
-                  else if (_celebrations.isEmpty)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: const BoxDecoration(
-                              color: Color(0xFFFEF3C7),
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(Icons.celebration_rounded, color: Color(0xFFD97706), size: 20),
-                          ),
-                          const SizedBox(width: 12),
-                          const Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'No active celebrations today',
-                                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'New celebrations posted by HR will appear here live.',
-                                  style: TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  else if (_celebrations.length == 1)
-                    _buildCelebrationCardWidget(_celebrations[0], 0, isFullWidth: true)
-                  else if (_celebrations.length == 2)
+            // CELEBRATIONS (Dynamic real-time feed & birthdays - hidden for Centurion Admission Staff)
+            if (!isCenturion)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Expanded(child: _buildCelebrationCardWidget(_celebrations[0], 0)),
-                        const SizedBox(width: 12),
-                        Expanded(child: _buildCelebrationCardWidget(_celebrations[1], 1)),
+                        const Text(
+                          'CELEBRATIONS',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF64748B),
+                            letterSpacing: 0.5,
+                          ),
+                        ),
+                        InkWell(
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => NotificationsScreen(userData: widget.userData),
+                              ),
+                            );
+                          },
+                          child: const Text(
+                            'View all',
+                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF7C3AED)),
+                          ),
+                        ),
                       ],
-                    )
-                  else
-                    SizedBox(
-                      height: 140,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: _celebrations.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 12),
-                        itemBuilder: (ctx, idx) => SizedBox(
-                          width: 165,
-                          child: _buildCelebrationCardWidget(_celebrations[idx], idx),
+                    ),
+                    const SizedBox(height: 12),
+
+                    if (_isLoadingCelebrations && _celebrations.isEmpty)
+                      const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(20),
+                          child: SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF7C3AED)),
+                          ),
+                        ),
+                      )
+                    else if (_celebrations.isEmpty)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: const Color(0xFFE2E8F0)),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: const BoxDecoration(
+                                color: Color(0xFFFEF3C7),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(Icons.celebration_rounded, color: Color(0xFFD97706), size: 20),
+                            ),
+                            const SizedBox(width: 12),
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'No active celebrations today',
+                                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                  ),
+                                  SizedBox(height: 2),
+                                  Text(
+                                    'New celebrations posted by HR will appear here live.',
+                                    style: TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (_celebrations.length == 1)
+                      _buildCelebrationCardWidget(_celebrations[0], 0, isFullWidth: true)
+                    else if (_celebrations.length == 2)
+                      Row(
+                        children: [
+                          Expanded(child: _buildCelebrationCardWidget(_celebrations[0], 0)),
+                          const SizedBox(width: 12),
+                          Expanded(child: _buildCelebrationCardWidget(_celebrations[1], 1)),
+                        ],
+                      )
+                    else
+                      SizedBox(
+                        height: 140,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: _celebrations.length,
+                          separatorBuilder: (_, __) => const SizedBox(width: 12),
+                          itemBuilder: (ctx, idx) => SizedBox(
+                            width: 165,
+                            child: _buildCelebrationCardWidget(_celebrations[idx], idx),
+                          ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
-            ),
             const SizedBox(height: 36),
           ],
         ),

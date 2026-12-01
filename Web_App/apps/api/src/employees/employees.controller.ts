@@ -87,6 +87,16 @@ export class EmployeesController {
     );
   }
 
+  @Get('departments')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'List departments for the active company' })
+  getDepartments(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+  ) {
+    return this.employeesService.getDepartments(user, companyId);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get detailed employee profile' })
   findOne(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
@@ -141,6 +151,36 @@ export class EmployeesController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.employeesService.bulkShift(employeeIds, shiftId, user);
+  }
+
+  @Post('bulk-manager')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Assign reporting manager to multiple employees (HR only)' })
+  bulkManager(
+    @Body('employee_ids') employeeIds: string[],
+    @Body('reporting_manager_id') reportingManagerId: string | null,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.employeesService.bulkAssignManager(employeeIds, reportingManagerId, user);
+  }
+
+  @Post('bulk-department')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Assign department to multiple employees (HR only)' })
+  bulkDepartment(
+    @Body('employee_ids') employeeIds: string[],
+    @Body('department_id') departmentId: string | null,
+    @Body('department_title') departmentTitle: string | undefined,
+    @Body('company_id') companyId: string | undefined,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.employeesService.bulkAssignDepartment(
+      employeeIds,
+      departmentId,
+      departmentTitle,
+      user,
+      companyId,
+    );
   }
 
   @Post('sync-attendance')

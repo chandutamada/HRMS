@@ -358,7 +358,7 @@ export class AttendanceService {
       const shiftStartMinutes = shift
         ? parseInt(shift.startTime.split(':')[0]) * 60 + parseInt(shift.startTime.split(':')[1])
         : 540;
-      const gracePeriod = shift?.gracePeriodMinutes || 30;
+      const gracePeriod = shift?.gracePeriodMinutes ?? 30;
       const lateThreshold = shiftStartMinutes + gracePeriod;
 
       const isLate = checkInMinutesOfDay > lateThreshold;

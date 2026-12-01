@@ -4,6 +4,9 @@ import 'home_tab.dart';
 import 'action_tab.dart';
 import 'explore_tab.dart';
 import 'engage_tab.dart';
+import 'my_calendar_screen.dart';
+import 'profile_screen.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../services/location_service.dart';
 
@@ -27,17 +30,27 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int _currentIndex = 0;
   Timer? _liveLocationTimer;
 
+  late final bool _isCenturionStaff;
   late final List<Widget> _tabs;
 
   @override
   void initState() {
     super.initState();
-    _tabs = [
-      HomeTab(userData: widget.userData),
-      ActionTab(userData: widget.userData),
-      ExploreTab(userData: widget.userData),
-      EngageTab(userData: widget.userData),
-    ];
+    _isCenturionStaff = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
+    if (_isCenturionStaff) {
+      _tabs = [
+        HomeTab(userData: widget.userData),
+        MyCalendarScreen(userData: widget.userData, showBackButton: false),
+        ProfileScreen(userData: widget.userData, showBackButton: false),
+      ];
+    } else {
+      _tabs = [
+        HomeTab(userData: widget.userData),
+        ActionTab(userData: widget.userData),
+        ExploreTab(userData: widget.userData),
+        EngageTab(userData: widget.userData),
+      ];
+    }
 
     _startLiveLocationBroadcasting();
   }
@@ -111,28 +124,46 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             fontSize: 11,
             fontWeight: FontWeight.w500,
           ),
-          items: const [
-            BottomNavigationBarItem(
-              icon: Icon(Icons.home_outlined),
-              activeIcon: Icon(Icons.home_rounded),
-              label: 'Home',
-            ),
-            BottomNavigationBarItem(
-              icon: Icon(Icons.bolt_outlined),
-              activeIcon: Icon(Icons.bolt_rounded),
-              label: 'Action',
-            ),
-            BottomNavigationBarItem(
-              icon: Icon(Icons.grid_view_outlined),
-              activeIcon: Icon(Icons.grid_view_rounded),
-              label: 'Explore',
-            ),
-            BottomNavigationBarItem(
-              icon: Icon(Icons.sensors_outlined),
-              activeIcon: Icon(Icons.sensors_rounded),
-              label: 'Engage',
-            ),
-          ],
+          items: _isCenturionStaff
+              ? const [
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.home_outlined),
+                    activeIcon: Icon(Icons.home_rounded),
+                    label: 'Home',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.calendar_month_outlined),
+                    activeIcon: Icon(Icons.calendar_month_rounded),
+                    label: 'Calendar',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.person_outline_rounded),
+                    activeIcon: Icon(Icons.person_rounded),
+                    label: 'Profile',
+                  ),
+                ]
+              : const [
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.home_outlined),
+                    activeIcon: Icon(Icons.home_rounded),
+                    label: 'Home',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.bolt_outlined),
+                    activeIcon: Icon(Icons.bolt_rounded),
+                    label: 'Action',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.grid_view_outlined),
+                    activeIcon: Icon(Icons.grid_view_rounded),
+                    label: 'Explore',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: Icon(Icons.sensors_outlined),
+                    activeIcon: Icon(Icons.sensors_rounded),
+                    label: 'Engage',
+                  ),
+                ],
         ),
       ),
     );

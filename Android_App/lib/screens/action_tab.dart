@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../core/utils/company_utils.dart';
 import 'leave_tab.dart';
 import 'attendance_tab.dart';
 
@@ -8,6 +9,7 @@ class ActionTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(userData);
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
@@ -27,22 +29,24 @@ class ActionTab extends StatelessWidget {
               ),
               const SizedBox(height: 12),
 
-              _buildActionCard(
-                context,
-                icon: Icons.flight_takeoff,
-                iconColor: const Color(0xFF2563EB),
-                title: 'Apply for Leave',
-                subtitle: 'Casual (CL), Sick (SL), Earned (EL) with Sandwich rules',
-                badgeText: 'Policy Active',
-                badgeColor: const Color(0xFFDCFCE7),
-                onTap: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => LeaveTab(userData: userData)),
-                  );
-                },
-              ),
-              const SizedBox(height: 12),
+              if (!isCenturion) ...[
+                _buildActionCard(
+                  context,
+                  icon: Icons.flight_takeoff,
+                  iconColor: const Color(0xFF2563EB),
+                  title: 'Apply for Leave',
+                  subtitle: 'Casual (CL), Sick (SL), Earned (EL) with Sandwich rules',
+                  badgeText: 'Policy Active',
+                  badgeColor: const Color(0xFFDCFCE7),
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => LeaveTab(userData: userData)),
+                    );
+                  },
+                ),
+                const SizedBox(height: 12),
+              ],
 
               _buildActionCard(
                 context,

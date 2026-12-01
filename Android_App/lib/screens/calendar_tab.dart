@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 
 class CalendarTab extends StatefulWidget {
@@ -12,7 +13,7 @@ class CalendarTab extends StatefulWidget {
 
 class _CalendarTabState extends State<CalendarTab> {
   String _selectedOption = 'Holidays';
-  final List<String> _options = ['Holidays', 'Payslips', 'Attendance', 'Office Timing'];
+  late final List<String> _options;
 
   Map<String, dynamic>? _calendarData;
   bool _isLoading = true;
@@ -21,6 +22,9 @@ class _CalendarTabState extends State<CalendarTab> {
   @override
   void initState() {
     super.initState();
+    _options = CompanyUtils.isCenturionAdmissionStaff(widget.userData)
+        ? ['Holidays', 'Attendance', 'Office Timing']
+        : ['Holidays', 'Payslips', 'Attendance', 'Office Timing'];
     _fetchCalendarData();
   }
 

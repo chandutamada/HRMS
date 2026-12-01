@@ -17,6 +17,68 @@ import * as path from 'path';
 export class EmployeesService {
   constructor(private prisma: PrismaService) {}
 
+  private async resolveDepartmentId(
+    client: any,
+    companyId: string | null | undefined,
+    departmentTitle?: string,
+  ): Promise<string | null> {
+    const title = departmentTitle?.trim();
+    if (!title || !companyId) return null;
+
+    const existingDept = await client.department.findFirst({
+      where: { companyId, name: title },
+    });
+    if (existingDept) return existingDept.id;
+
+    const code = title.toUpperCase().replace(/[^A-Z0-9]/g, '_').substring(0, 20) || 'DEPT';
+    const createdDept = await client.department.create({
+      data: {
+        companyId,
+        name: title,
+        code: `${code}_${Math.floor(1000 + Math.random() * 9000)}`,
+      },
+    });
+    return createdDept.id;
+  }
+
+  private async resolveReportingManagerId(
+    client: any,
+    companyId: string | null | undefined,
+    mgrRef?: string,
+  ): Promise<string | null> {
+    const ref = mgrRef?.trim();
+    if (!ref) return null;
+
+    const tokens = ref.split(/\s+/).filter(Boolean);
+    const orConditions: any[] = [
+      { id: ref },
+      { employeeCode: ref },
+      { email: ref },
+      { firstName: { contains: ref } },
+      { lastName: { contains: ref } },
+    ];
+    if (tokens.length >= 2) {
+      orConditions.push({
+        AND: [
+          { firstName: { contains: tokens[0] } },
+          { lastName: { contains: tokens.slice(1).join(' ') } },
+        ],
+      });
+    }
+
+    if (companyId) {
+      const companyMgr = await client.employee.findFirst({
+        where: { companyId, OR: orConditions },
+      });
+      if (companyMgr) return companyMgr.id;
+    }
+
+    const globalMgr = await client.employee.findFirst({
+      where: { OR: orConditions },
+    });
+    return globalMgr ? globalMgr.id : null;
+  }
+
   async findAll(
     user: AuthenticatedUser,
     params: {
@@ -250,47 +312,14 @@ export class EmployeesService {
       }
 
       // 3b. Resolve Department if departmentTitle/department is provided
-      let departmentId = dto.departmentId || null;
       const deptTitle = dto.departmentTitle?.trim() || (dto as any).department?.trim() || (dto as any).departmentName?.trim();
-      if (!departmentId && deptTitle) {
-        const title = deptTitle;
-        const code = title.toUpperCase().replace(/[^A-Z0-9]/g, '_').substring(0, 20);
-        const existingDept = await tx.department.findFirst({
-          where: { companyId: targetCompanyId, name: title },
-        });
-        if (existingDept) {
-          departmentId = existingDept.id;
-        } else {
-          const createdDept = await tx.department.create({
-            data: {
-              companyId: targetCompanyId,
-              name: title,
-              code: `${code}_${Math.floor(1000 + Math.random() * 9000)}`,
-            },
-          });
-          departmentId = createdDept.id;
-        }
-      }
+      const departmentId =
+        dto.departmentId || (await this.resolveDepartmentId(tx, targetCompanyId, deptTitle));
 
       // 3c. Resolve Reporting Manager if code, email, or name is provided
-      let reportingManagerId = dto.reportingManagerId || null;
       const mgrRef = dto.reportingManager?.trim() || (dto as any).reporting_manager?.trim();
-      if (!reportingManagerId && mgrRef) {
-        const mgr = await tx.employee.findFirst({
-          where: {
-            companyId: targetCompanyId,
-            OR: [
-              { employeeCode: mgrRef },
-              { email: mgrRef },
-              { firstName: { contains: mgrRef } },
-              { lastName: { contains: mgrRef } },
-            ],
-          },
-        });
-        if (mgr) {
-          reportingManagerId = mgr.id;
-        }
-      }
+      const reportingManagerId =
+        dto.reportingManagerId || (await this.resolveReportingManagerId(tx, targetCompanyId, mgrRef));
 
       const deviceIdVal = dto.deviceUserId || (dto as any).device_user_id || dto.emergencyContactRelation || null;
 
@@ -448,45 +477,39 @@ export class EmployeesService {
     }
     delete dataToUpdate.designationTitle;
 
-    // Resolve department if departmentTitle is provided
-    if (!dataToUpdate.departmentId && (dto as any).departmentTitle?.trim()) {
-      const title = (dto as any).departmentTitle.trim();
-      const code = title.toUpperCase().replace(/[^A-Z0-9]/g, '_').substring(0, 20);
-      const existingDept = await this.prisma.department.findFirst({
-        where: { companyId: employee.companyId, name: title },
-      });
-      if (existingDept) {
-        dataToUpdate.departmentId = existingDept.id;
+    // Resolve department if departmentTitle is provided (or clear if empty string passed explicitly)
+    const rawDeptTitle = (dto as any).departmentTitle;
+    if (dataToUpdate.departmentId === undefined && rawDeptTitle !== undefined) {
+      if (rawDeptTitle.trim() === '') {
+        dataToUpdate.departmentId = null;
       } else {
-        const createdDept = await this.prisma.department.create({
-          data: {
-            companyId: employee.companyId,
-            name: title,
-            code: `${code}_${Math.floor(1000 + Math.random() * 9000)}`,
-          },
-        });
-        dataToUpdate.departmentId = createdDept.id;
+        dataToUpdate.departmentId = await this.resolveDepartmentId(
+          this.prisma,
+          employee.companyId,
+          rawDeptTitle,
+        );
       }
     }
     delete (dataToUpdate as any).departmentTitle;
 
-    // Resolve reporting manager if reportingManager string is provided
-    const mgrRef = (dto as any).reportingManager?.trim();
-    if (!dataToUpdate.reportingManagerId && mgrRef) {
-      const mgr = await this.prisma.employee.findFirst({
-        where: {
-          companyId: employee.companyId,
-          OR: [
-            { employeeCode: mgrRef },
-            { email: mgrRef },
-            { firstName: { contains: mgrRef } },
-            { lastName: { contains: mgrRef } },
-          ],
-        },
-      });
-      if (mgr) {
-        dataToUpdate.reportingManagerId = mgr.id;
+    // Resolve reporting manager if reportingManager string is provided (or clear if empty string passed explicitly)
+    const rawMgrRef = (dto as any).reportingManager;
+    if (dataToUpdate.reportingManagerId === undefined && rawMgrRef !== undefined) {
+      if (rawMgrRef.trim() === '') {
+        dataToUpdate.reportingManagerId = null;
+      } else {
+        const resolvedMgrId = await this.resolveReportingManagerId(
+          this.prisma,
+          employee.companyId,
+          rawMgrRef,
+        );
+        if (resolvedMgrId && resolvedMgrId !== id) {
+          dataToUpdate.reportingManagerId = resolvedMgrId;
+        }
       }
+    }
+    if (dataToUpdate.reportingManagerId === id) {
+      dataToUpdate.reportingManagerId = null;
     }
     delete (dataToUpdate as any).reportingManager;
 
@@ -683,45 +706,18 @@ export class EmployeesService {
       }
     }
 
-    let departmentId = dto.departmentId || undefined;
     const deptTitle = dto.departmentTitle?.trim() || (dto as any).department?.trim() || (dto as any).departmentName?.trim();
-    if (!departmentId && deptTitle && targetCompanyId) {
-      const existingDept = await this.prisma.department.findFirst({
-        where: { companyId: targetCompanyId, name: deptTitle },
-      });
-      if (existingDept) {
-        departmentId = existingDept.id;
-      } else {
-        const code = deptTitle.toUpperCase().replace(/[^A-Z0-9]/g, '_').substring(0, 20);
-        const created = await this.prisma.department.create({
-          data: {
-            companyId: targetCompanyId,
-            name: deptTitle,
-            code: `${code}_${Math.floor(1000 + Math.random() * 9000)}`,
-          },
-        });
-        departmentId = created.id;
-      }
-    }
+    const departmentId =
+      dto.departmentId ||
+      (await this.resolveDepartmentId(this.prisma, targetCompanyId, deptTitle)) ||
+      undefined;
 
-    let reportingManagerId = dto.reportingManagerId || undefined;
     const mgrRef = dto.reportingManager?.trim() || (dto as any).reporting_manager?.trim();
-    if (!reportingManagerId && mgrRef && targetCompanyId) {
-      const mgr = await this.prisma.employee.findFirst({
-        where: {
-          companyId: targetCompanyId,
-          OR: [
-            { employeeCode: mgrRef },
-            { email: mgrRef },
-            { firstName: { contains: mgrRef } },
-            { lastName: { contains: mgrRef } },
-          ],
-        },
-      });
-      if (mgr) {
-        reportingManagerId = mgr.id;
-      }
-    }
+    const resolvedMgrId =
+      dto.reportingManagerId ||
+      (await this.resolveReportingManagerId(this.prisma, targetCompanyId, mgrRef)) ||
+      undefined;
+    const reportingManagerId = resolvedMgrId && resolvedMgrId !== id ? resolvedMgrId : undefined;
 
     const deviceId = dto.deviceUserId || (dto as any).device_user_id;
 
@@ -802,6 +798,93 @@ export class EmployeesService {
     return {
       updated: res.count,
     };
+  }
+
+  async bulkAssignManager(
+    employeeIds: string[],
+    reportingManagerId: string | null,
+    user: AuthenticatedUser,
+  ) {
+    if (!Array.isArray(employeeIds) || employeeIds.length === 0) {
+      throw new BadRequestException('Select at least one employee');
+    }
+
+    let finalManagerId: string | null = reportingManagerId?.trim() || null;
+    if (finalManagerId) {
+      const manager = await this.prisma.employee.findUnique({ where: { id: finalManagerId } });
+      if (!manager) {
+        throw new NotFoundException('Selected reporting manager not found');
+      }
+      finalManagerId = manager.id;
+    }
+
+    // Prevent assigning an employee as their own reporting manager
+    const targetIds = finalManagerId
+      ? employeeIds.filter((eid) => eid !== finalManagerId)
+      : employeeIds;
+
+    if (targetIds.length === 0) {
+      return { updated: 0 };
+    }
+
+    const res = await this.prisma.employee.updateMany({
+      where: { id: { in: targetIds } },
+      data: { reportingManagerId: finalManagerId },
+    });
+
+    return {
+      updated: res.count,
+    };
+  }
+
+  async bulkAssignDepartment(
+    employeeIds: string[],
+    departmentId: string | null,
+    departmentTitle: string | undefined,
+    user: AuthenticatedUser,
+    companyId?: string,
+  ) {
+    if (!Array.isArray(employeeIds) || employeeIds.length === 0) {
+      throw new BadRequestException('Select at least one employee');
+    }
+
+    const targetCompanyId =
+      companyId || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+
+    let resolvedDeptId: string | null = departmentId?.trim() || null;
+    if (!resolvedDeptId && departmentTitle?.trim()) {
+      let effectiveCompanyId = targetCompanyId;
+      if (!effectiveCompanyId) {
+        const firstEmp = await this.prisma.employee.findFirst({
+          where: { id: { in: employeeIds } },
+          select: { companyId: true },
+        });
+        effectiveCompanyId = firstEmp?.companyId || undefined;
+      }
+      resolvedDeptId = await this.resolveDepartmentId(
+        this.prisma,
+        effectiveCompanyId,
+        departmentTitle,
+      );
+    }
+
+    const res = await this.prisma.employee.updateMany({
+      where: { id: { in: employeeIds } },
+      data: { departmentId: resolvedDeptId },
+    });
+
+    return {
+      updated: res.count,
+    };
+  }
+
+  async getDepartments(user: AuthenticatedUser, companyId?: string) {
+    const targetCompanyId =
+      companyId || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+    return this.prisma.department.findMany({
+      where: targetCompanyId ? { companyId: targetCompanyId } : undefined,
+      orderBy: { name: 'asc' },
+    });
   }
 
   async syncAttendance(empId?: string) {

@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 
 enum DayAttendanceStatus {
   present,
+  late,
   absent,
   leave,
   halfDay,
@@ -15,7 +17,12 @@ enum DayAttendanceStatus {
 
 class MyCalendarScreen extends StatefulWidget {
   final Map<String, dynamic> userData;
-  const MyCalendarScreen({super.key, required this.userData});
+  final bool showBackButton;
+  const MyCalendarScreen({
+    super.key,
+    required this.userData,
+    this.showBackButton = true,
+  });
 
   @override
   State<MyCalendarScreen> createState() => _MyCalendarScreenState();
@@ -42,6 +49,7 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
 
   Future<void> _loadCalendarData() async {
     setState(() => _isLoading = true);
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
 
     final year = _currentMonth.year;
     final month = _currentMonth.month;
@@ -60,7 +68,7 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
           'year': year,
           'month': month,
         },
-      ).timeout(const Duration(seconds: 4));
+      ).timeout(const Duration(seconds: 6));
 
       final attItems = (attRes.data['data']?['items'] as List<dynamic>?) ?? [];
       for (final item in attItems) {
@@ -71,16 +79,28 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
             _dayDetailData[day] = Map<String, dynamic>.from(item as Map);
 
             final statusStr = (item['status'] ?? '').toString().toUpperCase();
+            final isLate = item['isLate'] == true ||
+                ((item['lateMinutes'] as num?)?.toInt() ?? 0) > 0;
+
             if (statusStr == 'PRESENT') {
-              _attendanceStatusMap[day] = DayAttendanceStatus.present;
+              _attendanceStatusMap[day] =
+                  isLate ? DayAttendanceStatus.late : DayAttendanceStatus.present;
             } else if (statusStr == 'ABSENT') {
               _attendanceStatusMap[day] = DayAttendanceStatus.absent;
             } else if (statusStr == 'HALF_DAY') {
-              _attendanceStatusMap[day] = DayAttendanceStatus.halfDay;
+              _attendanceStatusMap[day] = isCenturion
+                  ? (isLate ? DayAttendanceStatus.late : DayAttendanceStatus.present)
+                  : DayAttendanceStatus.halfDay;
             } else if (statusStr == 'LEAVE') {
-              _attendanceStatusMap[day] = DayAttendanceStatus.leave;
+              _attendanceStatusMap[day] = isCenturion
+                  ? DayAttendanceStatus.absent
+                  : DayAttendanceStatus.leave;
             } else if (statusStr == 'MISSED_PUNCH') {
-              _attendanceStatusMap[day] = DayAttendanceStatus.missedPunch;
+              _attendanceStatusMap[day] = isCenturion
+                  ? (item['firstCheckIn'] != null
+                      ? (isLate ? DayAttendanceStatus.late : DayAttendanceStatus.present)
+                      : DayAttendanceStatus.absent)
+                  : DayAttendanceStatus.missedPunch;
             } else if (statusStr == 'HOLIDAY') {
               _attendanceStatusMap[day] = DayAttendanceStatus.holidayWeeklyOff;
             }
@@ -100,7 +120,7 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
           'year': year,
           'month': month,
         },
-      ).timeout(const Duration(seconds: 4));
+      ).timeout(const Duration(seconds: 6));
 
       final holItems = (holRes.data['data']?['items'] as List<dynamic>?) ?? [];
       for (final h in holItems) {
@@ -108,37 +128,44 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
           final dt = DateTime.tryParse(h['date'].toString());
           if (dt != null && dt.year == year && dt.month == month) {
             _holidayNamesMap[dt.day] = h['name']?.toString() ?? 'Official Holiday';
-            _attendanceStatusMap[dt.day] = DayAttendanceStatus.holidayWeeklyOff;
-          }
-        }
-      }
-    } catch (_) {}
-
-    try {
-      // 3. Fetch Approved Leaves for the employee
-      final leaveRes = await ApiService().dio.get('/leave/applications/my').timeout(const Duration(seconds: 4));
-      final leaveItems = (leaveRes.data['data'] as List<dynamic>?) ?? [];
-      for (final l in leaveItems) {
-        if (l['status'] == 'APPROVED' || l['status'] == 'PENDING') {
-          final start = DateTime.tryParse(l['startDate']?.toString() ?? '');
-          final end = DateTime.tryParse(l['endDate']?.toString() ?? '');
-          if (start != null && end != null) {
-            DateTime cur = DateTime(start.year, start.month, start.day);
-            final finish = DateTime(end.year, end.month, end.day);
-            while (!cur.isAfter(finish)) {
-              if (cur.year == year && cur.month == month) {
-                _attendanceStatusMap[cur.day] = DayAttendanceStatus.leave;
-                _dayDetailData[cur.day] = {
-                  'leaveReason': l['reason'],
-                  'leaveType': l['leaveType']?['name'] ?? 'Approved Leave',
-                };
-              }
-              cur = cur.add(const Duration(days: 1));
+            if (!_dayDetailData.containsKey(dt.day)) {
+              _attendanceStatusMap[dt.day] = DayAttendanceStatus.holidayWeeklyOff;
             }
           }
         }
       }
     } catch (_) {}
+
+    if (!isCenturion) {
+      try {
+        // 3. Fetch Approved Leaves for standard companies (hidden for Centurion Admission Staff)
+        final leaveRes = await ApiService()
+            .dio
+            .get('/leave/applications/my')
+            .timeout(const Duration(seconds: 6));
+        final leaveItems = (leaveRes.data['data'] as List<dynamic>?) ?? [];
+        for (final l in leaveItems) {
+          if (l['status'] == 'APPROVED' || l['status'] == 'PENDING') {
+            final start = DateTime.tryParse(l['startDate']?.toString() ?? '');
+            final end = DateTime.tryParse(l['endDate']?.toString() ?? '');
+            if (start != null && end != null) {
+              DateTime cur = DateTime(start.year, start.month, start.day);
+              final finish = DateTime(end.year, end.month, end.day);
+              while (!cur.isAfter(finish)) {
+                if (cur.year == year && cur.month == month) {
+                  _attendanceStatusMap[cur.day] = DayAttendanceStatus.leave;
+                  _dayDetailData[cur.day] = {
+                    'leaveReason': l['reason'],
+                    'leaveType': l['leaveType']?['name'] ?? 'Approved Leave',
+                  };
+                }
+                cur = cur.add(const Duration(days: 1));
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
 
     _computeCalendarStatusForMonth(year, month);
 
@@ -220,9 +247,11 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
   Color _getStatusColor(DayAttendanceStatus? status) {
     switch (status) {
       case DayAttendanceStatus.present:
-        return const Color(0xFF16A34A); // Green
+        return const Color(0xFF16A34A); // Green (On Time)
+      case DayAttendanceStatus.late:
+        return const Color(0xFFEAB308); // Yellow (Late Punch-In)
       case DayAttendanceStatus.absent:
-        return const Color(0xFFDC2626); // Red
+        return const Color(0xFFDC2626); // Red (No Punch-In / Absent)
       case DayAttendanceStatus.leave:
         return const Color(0xFF2563EB); // Blue
       case DayAttendanceStatus.halfDay:
@@ -235,7 +264,7 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
         return const Color(0xFF64748B); // Slate grey
       case DayAttendanceStatus.pending:
       default:
-        return const Color(0xFFF59E0B); // Amber / Pending
+        return const Color(0xFF6366F1); // Indigo / Today In Progress
     }
   }
 
@@ -251,9 +280,11 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
 
     switch (status) {
       case DayAttendanceStatus.present:
-        return 'Present';
+        return 'On Time (Present)';
+      case DayAttendanceStatus.late:
+        return 'Late Punch-In';
       case DayAttendanceStatus.absent:
-        return 'Absent';
+        return 'Absent (No Punch-In)';
       case DayAttendanceStatus.leave:
         return 'Leave';
       case DayAttendanceStatus.halfDay:
@@ -263,12 +294,54 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
       case DayAttendanceStatus.presentHoliday:
         return 'Present On Holiday/Weekly Off';
       case DayAttendanceStatus.holidayWeeklyOff:
-        return 'Holiday/Weekly Off';
+        return 'Holiday / Weekly Off';
       case DayAttendanceStatus.pending:
-        return 'Pending / In Progress';
+        return 'Pending (Today)';
       default:
         return 'Working Day';
     }
+  }
+
+  String _formatCompactWorkHours(Map<String, dynamic>? detail) {
+    if (detail == null) return '';
+    int totalMins = (detail['totalWorkMinutes'] as num?)?.toInt() ?? 0;
+    if (totalMins <= 0 && detail['firstCheckIn'] != null && detail['lastCheckOut'] == null) {
+      final checkInDt = DateTime.tryParse(detail['firstCheckIn'].toString())?.toLocal();
+      if (checkInDt != null) {
+        final now = DateTime.now();
+        if (checkInDt.year == now.year && checkInDt.month == now.month && checkInDt.day == now.day) {
+          totalMins = now.difference(checkInDt).inMinutes;
+        }
+      }
+    }
+    if (totalMins <= 0) {
+      return detail['firstCheckIn'] != null ? 'In' : '';
+    }
+    final h = totalMins ~/ 60;
+    final m = totalMins % 60;
+    return '${h}h ${m}m';
+  }
+
+  String _formatFullWorkHours(Map<String, dynamic>? detail) {
+    if (detail == null) return '0 hrs';
+    int totalMins = (detail['totalWorkMinutes'] as num?)?.toInt() ?? 0;
+    bool inProgress = false;
+    if (totalMins <= 0 && detail['firstCheckIn'] != null && detail['lastCheckOut'] == null) {
+      final checkInDt = DateTime.tryParse(detail['firstCheckIn'].toString())?.toLocal();
+      if (checkInDt != null) {
+        final now = DateTime.now();
+        if (checkInDt.year == now.year && checkInDt.month == now.month && checkInDt.day == now.day) {
+          totalMins = now.difference(checkInDt).inMinutes;
+          inProgress = true;
+        }
+      }
+    }
+    if (totalMins <= 0) {
+      return detail['firstCheckIn'] != null ? 'In Progress' : '0 hrs';
+    }
+    final h = totalMins ~/ 60;
+    final m = totalMins % 60;
+    return '$h hrs $m mins${inProgress ? ' (Live)' : ''}';
   }
 
   void _previousMonth() {
@@ -288,6 +361,7 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
   @override
   Widget build(BuildContext context) {
     final monthName = DateFormat('MMMM yyyy').format(_currentMonth);
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
 
     return Scaffold(
       backgroundColor: const Color(0xFFF1F5F9),
@@ -305,13 +379,16 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
             ),
             child: Row(
               children: [
-                IconButton(
-                  icon: const Icon(Icons.arrow_back, color: Colors.white),
-                  onPressed: () => Navigator.pop(context),
-                ),
-                const SizedBox(width: 8),
+                if (widget.showBackButton) ...[
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back, color: Colors.white),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                  const SizedBox(width: 8),
+                ] else
+                  const SizedBox(width: 8),
                 const Text(
-                  'My Calendar',
+                  'My Attendance Calendar',
                   style: TextStyle(
                     fontSize: 20,
                     fontWeight: FontWeight.bold,
@@ -319,6 +396,11 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
                   ),
                 ),
                 const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.refresh_rounded, color: Colors.white),
+                  onPressed: _loadCalendarData,
+                  tooltip: 'Refresh Attendance',
+                ),
                 if (_isLoading)
                   const SizedBox(
                     width: 20,
@@ -445,41 +527,75 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              child: Column(
-                                children: [
-                                  _buildLegendItem(DayAttendanceStatus.present),
-                                  const SizedBox(height: 12),
-                                  _buildLegendItem(DayAttendanceStatus.leave),
-                                  const SizedBox(height: 12),
-                                  _buildLegendItem(DayAttendanceStatus.missedPunch),
-                                  const SizedBox(height: 12),
-                                  _buildLegendItem(DayAttendanceStatus.pending),
-                                ],
+                        if (isCenturion)
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  children: [
+                                    _buildLegendItem(DayAttendanceStatus.present),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.late),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.pending),
+                                  ],
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 16),
-                            Expanded(
-                              child: Column(
-                                children: [
-                                  _buildLegendItem(DayAttendanceStatus.absent),
-                                  const SizedBox(height: 12),
-                                  _buildLegendItem(DayAttendanceStatus.halfDay),
-                                  const SizedBox(height: 12),
-                                  _buildLegendItem(DayAttendanceStatus.presentHoliday),
-                                  const SizedBox(height: 12),
-                                  _buildLegendItem(DayAttendanceStatus.holidayWeeklyOff),
-                                ],
+                              const SizedBox(width: 16),
+                              Expanded(
+                                child: Column(
+                                  children: [
+                                    _buildLegendItem(DayAttendanceStatus.absent),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.holidayWeeklyOff),
+                                  ],
+                                ),
                               ),
-                            ),
-                          ],
-                        ),
+                            ],
+                          )
+                        else
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  children: [
+                                    _buildLegendItem(DayAttendanceStatus.present),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.late),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.leave),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.missedPunch),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.pending),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 16),
+                              Expanded(
+                                child: Column(
+                                  children: [
+                                    _buildLegendItem(DayAttendanceStatus.absent),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.halfDay),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.presentHoliday),
+                                    const SizedBox(height: 12),
+                                    _buildLegendItem(DayAttendanceStatus.holidayWeeklyOff),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
                       ],
                     ),
                   ),
+                  const SizedBox(height: 20),
+
+                  // Daily Working Hours Breakdown
+                  _buildDailyHoursBreakdownCard(),
                 ],
               ),
             ),
@@ -567,7 +683,8 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       mainAxisSpacing: 8,
-      crossAxisSpacing: 8,
+      crossAxisSpacing: 6,
+      childAspectRatio: 0.85,
       children: dayWidgets,
     );
   }
@@ -582,23 +699,42 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
     required VoidCallback? onTap,
   }) {
     final dayStr = day < 10 ? '0$day' : '$day';
+    final detail = isCurrentMonth ? _dayDetailData[day] : null;
+    final compactHours = isCurrentMonth ? _formatCompactWorkHours(detail) : '';
+
+    final bool hasStatusHighlight = isCurrentMonth &&
+        (status == DayAttendanceStatus.present ||
+            status == DayAttendanceStatus.late ||
+            status == DayAttendanceStatus.absent);
+    final Color statusColor = _getStatusColor(status);
+
+    final Color bgColor;
+    if (isSelected) {
+      bgColor = Colors.white;
+    } else if (hasStatusHighlight) {
+      bgColor = statusColor.withValues(alpha: 0.14);
+    } else if (isToday) {
+      bgColor = const Color(0xFFF5F3FF);
+    } else if (isCurrentMonth) {
+      bgColor = const Color(0xFFF8FAFC);
+    } else {
+      bgColor = const Color(0xFFF1F5F9);
+    }
 
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(12),
       child: Container(
         decoration: BoxDecoration(
-          color: isSelected
-              ? Colors.white
-              : (isToday
-                  ? const Color(0xFFF5F3FF)
-                  : (isCurrentMonth ? const Color(0xFFF8FAFC) : const Color(0xFFF1F5F9))),
+          color: bgColor,
           borderRadius: BorderRadius.circular(12),
           border: isSelected
               ? Border.all(color: const Color(0xFF7C3AED), width: 2)
-              : (isToday
-                  ? Border.all(color: const Color(0xFFC4B5FD), width: 1.5)
-                  : Border.all(color: const Color(0xFFE2E8F0).withValues(alpha: 0.6))),
+              : (hasStatusHighlight
+                  ? Border.all(color: statusColor.withValues(alpha: 0.45), width: 1)
+                  : (isToday
+                      ? Border.all(color: const Color(0xFFC4B5FD), width: 1.5)
+                      : Border.all(color: const Color(0xFFE2E8F0).withValues(alpha: 0.6)))),
         ),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -606,8 +742,10 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
             Text(
               dayStr,
               style: TextStyle(
-                fontSize: 13,
-                fontWeight: (isSelected || isToday) ? FontWeight.bold : FontWeight.w600,
+                fontSize: 12.5,
+                fontWeight: (isSelected || isToday || hasStatusHighlight)
+                    ? FontWeight.bold
+                    : FontWeight.w600,
                 color: isCurrentMonth
                     ? (isSelected
                         ? const Color(0xFF7C3AED)
@@ -615,21 +753,206 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
                     : const Color(0xFFCBD5E1),
               ),
             ),
-            const SizedBox(height: 3),
-            // ONLY show attendance dot if status exists (never show on plain advance/future days)
+            const SizedBox(height: 2),
             if (isCurrentMonth && status != null)
               Container(
-                width: 5,
-                height: 5,
+                width: 6,
+                height: 6,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: _getStatusColor(status),
+                  color: statusColor,
                 ),
               )
             else
-              const SizedBox(height: 5),
+              const SizedBox(height: 6),
+            if (compactHours.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Text(
+                compactHours,
+                style: TextStyle(
+                  fontSize: 8.5,
+                  fontWeight: FontWeight.bold,
+                  color: hasStatusHighlight ? statusColor : const Color(0xFF475569),
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildDailyHoursBreakdownCard() {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final daysInMonth = DateTime(_currentMonth.year, _currentMonth.month + 1, 0).day;
+
+    final List<int> visibleDays = [];
+    for (int d = daysInMonth; d >= 1; d--) {
+      final dt = DateTime(_currentMonth.year, _currentMonth.month, d);
+      if (!dt.isAfter(today)) {
+        visibleDays.add(d);
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.04),
+            blurRadius: 16,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.access_time_filled_rounded, size: 18, color: Color(0xFF7C3AED)),
+              SizedBox(width: 8),
+              Text(
+                'Daily Attendance & Working Hours',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (visibleDays.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Center(
+                child: Text(
+                  'No attendance dates yet for this month.',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                ),
+              ),
+            )
+          else
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: visibleDays.length,
+              separatorBuilder: (_, __) => const Divider(height: 14, color: Color(0xFFF1F5F9)),
+              itemBuilder: (_, idx) {
+                final day = visibleDays[idx];
+                final date = DateTime(_currentMonth.year, _currentMonth.month, day);
+                final status = _attendanceStatusMap[day];
+                final detail = _dayDetailData[day];
+                final holidayName = _holidayNamesMap[day];
+                final statusColor = _getStatusColor(status);
+
+                final isLate = status == DayAttendanceStatus.late;
+                final lateMins = (detail?['lateMinutes'] as num?)?.toInt() ?? 0;
+
+                String label = _getStatusText(status, holidayName: holidayName);
+                if (isLate && lateMins > 0) {
+                  label = 'Late (${lateMins}m)';
+                }
+
+                String punchInStr = '—';
+                String punchOutStr = '—';
+                if (detail?['firstCheckIn'] != null) {
+                  punchInStr = DateFormat('hh:mm a')
+                      .format(DateTime.parse(detail!['firstCheckIn']).toLocal());
+                }
+                if (detail?['lastCheckOut'] != null) {
+                  punchOutStr = DateFormat('hh:mm a')
+                      .format(DateTime.parse(detail!['lastCheckOut']).toLocal());
+                }
+                final workHoursStr = _formatFullWorkHours(detail);
+
+                return InkWell(
+                  onTap: () => _showDayDetailModal(
+                    day,
+                    status,
+                    false,
+                    date.isAtSameMomentAs(today),
+                  ),
+                  borderRadius: BorderRadius.circular(10),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 10,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: statusColor,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                DateFormat('EEE, d MMM yyyy').format(date),
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF0F172A),
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                detail?['firstCheckIn'] != null
+                                    ? 'In: $punchInStr  •  Out: $punchOutStr'
+                                    : (holidayName ?? (status == DayAttendanceStatus.absent ? 'No punch-in recorded' : 'No punch recorded yet')),
+                                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: statusColor.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                label,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                  color: status == DayAttendanceStatus.late
+                                      ? const Color(0xFFB45309)
+                                      : statusColor,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              workHoursStr,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF1E293B),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+        ],
       ),
     );
   }
@@ -690,7 +1013,7 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
 
     String punchInStr = '—';
     String punchOutStr = '—';
-    String workHoursStr = '0 hrs';
+    String workHoursStr = _formatFullWorkHours(detail);
 
     if (detail != null) {
       if (detail['firstCheckIn'] != null) {
@@ -699,14 +1022,6 @@ class _MyCalendarScreenState extends State<MyCalendarScreen> {
       if (detail['lastCheckOut'] != null) {
         punchOutStr = DateFormat('hh:mm a').format(DateTime.parse(detail['lastCheckOut']).toLocal());
       }
-      if (detail['totalWorkMinutes'] != null && detail['totalWorkMinutes'] > 0) {
-        final totalM = detail['totalWorkMinutes'] as int;
-        workHoursStr = '${totalM ~/ 60} hrs ${totalM % 60} mins';
-      }
-    } else if (status == DayAttendanceStatus.present) {
-      punchInStr = '09:02 AM';
-      punchOutStr = '05:34 PM';
-      workHoursStr = '8 hrs 32 mins';
     }
 
     final officeLoc = widget.userData['employee']?['officeLocation'] as Map<String, dynamic>? ?? widget.userData['office'] as Map<String, dynamic>?;

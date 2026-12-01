@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import 'payslips_screen.dart';
 import 'attendance_tab.dart';
@@ -12,6 +13,8 @@ class ExploreTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(userData);
+    final companyName = CompanyUtils.getCompanyName(userData, fallback: 'Superbee Aeronautics');
     final emp = (userData['employee'] as Map<String, dynamic>?) ?? {};
     final fullName = (emp['fullName'] ?? userData['email'] ?? 'Employee').toString();
     final empCode = (userData['employeeCode'] ?? 'EMP').toString();
@@ -54,7 +57,7 @@ class ExploreTab extends StatelessWidget {
                         children: [
                           Text(fullName, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
                           const SizedBox(height: 2),
-                          Text('$empCode • Superbee Aeronautics', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+                          Text('$empCode • $companyName', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
                         ],
                       ),
                     ),
@@ -63,24 +66,26 @@ class ExploreTab extends StatelessWidget {
               ),
               const SizedBox(height: 20),
 
-              const Text(
-                'PAYROLL & COMPENSATION',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF64748B), letterSpacing: 0.5),
-              ),
-              const SizedBox(height: 10),
-              _buildExploreItem(
-                icon: Icons.receipt_long,
-                iconColor: const Color(0xFF2563EB),
-                title: 'My Payslips',
-                subtitle: 'Earnings, Deductions, and official PDF download',
-                onTap: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const PayslipsScreen()),
-                  );
-                },
-              ),
-              const SizedBox(height: 20),
+              if (!isCenturion) ...[
+                const Text(
+                  'PAYROLL & COMPENSATION',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF64748B), letterSpacing: 0.5),
+                ),
+                const SizedBox(height: 10),
+                _buildExploreItem(
+                  icon: Icons.receipt_long,
+                  iconColor: const Color(0xFF2563EB),
+                  title: 'My Payslips',
+                  subtitle: 'Earnings, Deductions, and official PDF download',
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const PayslipsScreen()),
+                    );
+                  },
+                ),
+                const SizedBox(height: 20),
+              ],
 
               const Text(
                 'TIME & ATTENDANCE',
@@ -114,24 +119,26 @@ class ExploreTab extends StatelessWidget {
               ),
               const SizedBox(height: 20),
 
-              const Text(
-                'LEAVE & TIME OFF',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF64748B), letterSpacing: 0.5),
-              ),
-              const SizedBox(height: 10),
-              _buildExploreItem(
-                icon: Icons.beach_access,
-                iconColor: const Color(0xFFF59E0B),
-                title: 'Leave Desk',
-                subtitle: 'Balances, Sandwich rule checks, and history',
-                onTap: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => LeaveTab(userData: userData)),
-                  );
-                },
-              ),
-              const SizedBox(height: 20),
+              if (!isCenturion) ...[
+                const Text(
+                  'LEAVE & TIME OFF',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF64748B), letterSpacing: 0.5),
+                ),
+                const SizedBox(height: 10),
+                _buildExploreItem(
+                  icon: Icons.beach_access,
+                  iconColor: const Color(0xFFF59E0B),
+                  title: 'Leave Desk',
+                  subtitle: 'Balances, Sandwich rule checks, and history',
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => LeaveTab(userData: userData)),
+                    );
+                  },
+                ),
+                const SizedBox(height: 20),
+              ],
 
               const Text(
                 'SECURITY & ACCOUNT',

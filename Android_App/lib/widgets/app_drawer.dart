@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../screens/login_screen.dart';
 import '../screens/payslips_screen.dart';
 import '../screens/leave_attendance_hub_screen.dart';
+import '../screens/attendance_tab.dart';
+import '../screens/my_calendar_screen.dart';
 import '../screens/profile_screen.dart';
 import '../screens/holiday_list_screen.dart';
 import '../screens/org_structure_screen.dart';
@@ -21,6 +24,7 @@ class AppDrawer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(userData);
     final employee = userData['employee'] as Map<String, dynamic>? ?? {};
     final fullName = employee['fullName'] ?? employee['firstName'] ?? userData['email']?.toString().split('@')[0] ?? 'Employee';
 
@@ -139,19 +143,48 @@ class AppDrawer extends StatelessWidget {
                     );
                   },
                 ),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.calendar_today_outlined,
-                  title: 'Leave & Attendance',
-                  isSelected: currentRoute == 'Leave & Attendance',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => LeaveAttendanceHubScreen(userData: userData)),
-                    );
-                  },
-                ),
+                if (!isCenturion)
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.calendar_today_outlined,
+                    title: 'Leave & Attendance',
+                    isSelected: currentRoute == 'Leave & Attendance',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => LeaveAttendanceHubScreen(userData: userData)),
+                      );
+                    },
+                  )
+                else ...[
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.calendar_month_outlined,
+                    title: 'My Calendar',
+                    isSelected: currentRoute == 'My Calendar',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => MyCalendarScreen(userData: userData)),
+                      );
+                    },
+                  ),
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.access_time_outlined,
+                    title: 'Attendance Logs',
+                    isSelected: currentRoute == 'Attendance Logs',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => AttendanceTab(userData: userData)),
+                      );
+                    },
+                  ),
+                ],
                 _buildDrawerItem(
                   context,
                   icon: Icons.event_note_outlined,
@@ -165,32 +198,34 @@ class AppDrawer extends StatelessWidget {
                     );
                   },
                 ),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.groups_outlined,
-                  title: 'My Team/ Org Structure',
-                  isSelected: currentRoute == 'My Team/ Org Structure',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => OrgStructureScreen(userData: userData)),
-                    );
-                  },
-                ),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.credit_card_outlined,
-                  title: 'Payroll/Payslip',
-                  isSelected: currentRoute == 'Payroll/Payslip',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => const PayslipsScreen()),
-                    );
-                  },
-                ),
+                if (!isCenturion)
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.groups_outlined,
+                    title: 'My Team/ Org Structure',
+                    isSelected: currentRoute == 'My Team/ Org Structure',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => OrgStructureScreen(userData: userData)),
+                      );
+                    },
+                  ),
+                if (!isCenturion)
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.credit_card_outlined,
+                    title: 'Payroll/Payslip',
+                    isSelected: currentRoute == 'Payroll/Payslip',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => const PayslipsScreen()),
+                      );
+                    },
+                  ),
                 _buildDrawerItem(
                   context,
                   icon: Icons.language_outlined,

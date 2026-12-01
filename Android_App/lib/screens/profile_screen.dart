@@ -1,15 +1,23 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../widgets/change_password_dialog.dart';
 import 'leave_tab.dart';
 import 'attendance_tab.dart';
+import 'login_screen.dart';
+import 'my_calendar_screen.dart';
 import 'payslips_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
   final Map<String, dynamic> userData;
-  const ProfileScreen({super.key, required this.userData});
+  final bool showBackButton;
+  const ProfileScreen({
+    super.key,
+    required this.userData,
+    this.showBackButton = true,
+  });
 
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
@@ -327,11 +335,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
               children: [
                 Row(
                   children: [
-                    IconButton(
-                      icon: const Icon(Icons.arrow_back, color: Colors.white),
-                      onPressed: () => Navigator.pop(context, _userData),
-                    ),
-                    const SizedBox(width: 8),
+                    if (widget.showBackButton) ...[
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back, color: Colors.white),
+                        onPressed: () => Navigator.pop(context, _userData),
+                      ),
+                      const SizedBox(width: 8),
+                    ] else
+                      const SizedBox(width: 8),
                     const Text(
                       'My Profile',
                       style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
@@ -470,28 +481,47 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   _buildProfileTile(Icons.phone_outlined, 'Mobile Number', phone.toString()),
                 ]),
                 const SizedBox(height: 16),
-                _buildInfoSection('HR RECORDS & SERVICES', [
-                  _buildNavTile(
-                    Icons.event_note_rounded,
-                    'Leaves & Absence',
-                    'Apply leave, track balances & HR approvals',
-                    () => Navigator.push(context, MaterialPageRoute(builder: (_) => LeaveTab(userData: _userData))),
-                  ),
-                  const Divider(height: 16, color: Color(0xFFF1F5F9)),
-                  _buildNavTile(
-                    Icons.access_time_rounded,
-                    'Attendance Logs',
-                    'Daily punch logs, geofence status & regularization',
-                    () => Navigator.push(context, MaterialPageRoute(builder: (_) => AttendanceTab(userData: _userData))),
-                  ),
-                  const Divider(height: 16, color: Color(0xFFF1F5F9)),
-                  _buildNavTile(
-                    Icons.receipt_long_rounded,
-                    'Payslips & Salary',
-                    'Official monthly salary statements & PDF download',
-                    () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PayslipsScreen())),
-                  ),
-                ]),
+                _buildInfoSection(
+                  'HR RECORDS & SERVICES',
+                  CompanyUtils.isCenturionAdmissionStaff(_userData)
+                      ? [
+                          _buildNavTile(
+                            Icons.calendar_month_rounded,
+                            'My Attendance Calendar',
+                            'Daily punch status (On Time, Late, Absent) & work hours',
+                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => MyCalendarScreen(userData: _userData))),
+                          ),
+                          const Divider(height: 16, color: Color(0xFFF1F5F9)),
+                          _buildNavTile(
+                            Icons.access_time_rounded,
+                            'Attendance Logs',
+                            'Daily punch-in / punch-out logs & geofence status',
+                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => AttendanceTab(userData: _userData))),
+                          ),
+                        ]
+                      : [
+                          _buildNavTile(
+                            Icons.event_note_rounded,
+                            'Leaves & Absence',
+                            'Apply leave, track balances & HR approvals',
+                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => LeaveTab(userData: _userData))),
+                          ),
+                          const Divider(height: 16, color: Color(0xFFF1F5F9)),
+                          _buildNavTile(
+                            Icons.access_time_rounded,
+                            'Attendance Logs',
+                            'Daily punch logs, geofence status & regularization',
+                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => AttendanceTab(userData: _userData))),
+                          ),
+                          const Divider(height: 16, color: Color(0xFFF1F5F9)),
+                          _buildNavTile(
+                            Icons.receipt_long_rounded,
+                            'Payslips & Salary',
+                            'Official monthly salary statements & PDF download',
+                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PayslipsScreen())),
+                          ),
+                        ],
+                ),
                 const SizedBox(height: 16),
                 _buildInfoSection('SECURITY & CREDENTIALS', [
                   _buildNavTile(
@@ -501,6 +531,32 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     () => ChangePasswordDialog.show(context),
                   ),
                 ]),
+                if (!widget.showBackButton) ...[
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 48,
+                    child: ElevatedButton.icon(
+                      onPressed: () async {
+                        await ApiService().clearAuth();
+                        if (context.mounted) {
+                          Navigator.of(context).pushAndRemoveUntil(
+                            MaterialPageRoute(builder: (_) => const LoginScreen()),
+                            (route) => false,
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.logout_rounded, size: 18),
+                      label: const Text('Sign Out', style: TextStyle(fontWeight: FontWeight.bold)),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFFEE2E2),
+                        foregroundColor: const Color(0xFFDC2626),
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

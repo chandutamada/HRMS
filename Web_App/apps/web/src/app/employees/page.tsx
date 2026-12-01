@@ -42,6 +42,8 @@ export default function EmployeesPage() {
   // Multi-selection
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkShiftId, setBulkShiftId] = useState<string>('');
+  const [bulkManagerId, setBulkManagerId] = useState<string>('');
+  const [bulkDeptTitle, setBulkDeptTitle] = useState<string>('');
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
@@ -121,7 +123,7 @@ export default function EmployeesPage() {
   const fetchEmployees = async () => {
     setIsLoading(true);
     try {
-      const [empRes, shiftRes] = await Promise.all([
+      const [empRes, shiftRes, deptRes] = await Promise.all([
         api.get<{ items: any[] }>('/employees', {
           limit: 200,
           companyId: activeCompany?.id || undefined,
@@ -129,10 +131,14 @@ export default function EmployeesPage() {
         api.get<any[]>('/shifts', {
           companyId: activeCompany?.id || undefined,
         }).catch(() => []),
+        api.get<any[]>('/employees/departments', {
+          companyId: activeCompany?.id || undefined,
+        }).catch(() => []),
       ]);
 
       setEmployees(empRes.items || []);
       setShifts(shiftRes || []);
+      setDepartments(deptRes || []);
     } catch (err) {
       console.error('Failed to load employees:', err);
     } finally {
@@ -201,6 +207,52 @@ export default function EmployeesPage() {
       fetchEmployees();
     } catch (err: any) {
       alert(err.message || 'Failed to bulk assign shift');
+    }
+  };
+
+  // Bulk Reporting Manager (HR only)
+  const handleBulkAssignManager = async () => {
+    if (selectedIds.length === 0) return;
+    try {
+      const res: any = await api.post('/employees/bulk-manager', {
+        employee_ids: selectedIds,
+        reporting_manager_id: bulkManagerId || null,
+      });
+      const updatedCount = res?.updated ?? selectedIds.length;
+      alert(
+        bulkManagerId
+          ? `Assigned reporting manager to ${updatedCount} employee(s).`
+          : `Cleared reporting manager for ${updatedCount} employee(s).`,
+      );
+      setSelectedIds([]);
+      setBulkManagerId('');
+      fetchEmployees();
+    } catch (err: any) {
+      alert(err.message || 'Failed to assign reporting manager');
+    }
+  };
+
+  // Bulk Department (HR only)
+  const handleBulkAssignDepartment = async () => {
+    if (selectedIds.length === 0) return;
+    try {
+      const res: any = await api.post('/employees/bulk-department', {
+        employee_ids: selectedIds,
+        department_id: null,
+        department_title: bulkDeptTitle.trim() || undefined,
+        company_id: activeCompany?.id || undefined,
+      });
+      const updatedCount = res?.updated ?? selectedIds.length;
+      alert(
+        bulkDeptTitle.trim()
+          ? `Assigned department "${bulkDeptTitle.trim()}" to ${updatedCount} employee(s).`
+          : `Cleared department for ${updatedCount} employee(s).`,
+      );
+      setSelectedIds([]);
+      setBulkDeptTitle('');
+      fetchEmployees();
+    } catch (err: any) {
+      alert(err.message || 'Failed to assign department');
     }
   };
 
@@ -308,7 +360,7 @@ export default function EmployeesPage() {
         phone: fPhone.trim() || undefined,
         departmentTitle: fDept.trim() || undefined,
         designationTitle: fDesig.trim() || undefined,
-        reportingManager: fManager.trim() || undefined,
+        reportingManagerId: fManager.trim() || undefined,
         deviceUserId: fDevId.trim() || undefined,
         joiningDate: fJoining,
         workLocationType: fAttType === 'gps' ? 'OFF_SITE' : 'ON_SITE',
@@ -349,10 +401,7 @@ export default function EmployeesPage() {
     setEditDevId(emp.deviceUserId || emp.emergencyContactRelation || emp.employeeCode || '');
     setEditDesig(emp.designation?.title || emp.designation?.name || (emp as any).designationTitle || '');
     setEditDeptId(emp.department?.name || emp.department?.title || (emp as any).departmentName || '');
-    setEditManagerId(
-      emp.reportingManager?.employeeCode ||
-      (emp.reportingManager ? `${emp.reportingManager.firstName || ''} ${emp.reportingManager.lastName || ''}`.trim() : '')
-    );
+    setEditManagerId(emp.reportingManager?.id || emp.reportingManagerId || '');
     setEditAttType(emp.workLocationType === 'OFF_SITE' || emp.workLocationType === 'REMOTE' ? 'gps' : 'biometric');
     setEditWorkMode(emp.workLocationType === 'OFF_SITE' || emp.workLocationType === 'REMOTE' ? 'wfh' : 'office');
     setEditJoining(emp.joiningDate ? emp.joiningDate.split('T')[0] : '');
@@ -381,9 +430,9 @@ export default function EmployeesPage() {
         deviceUserId: editDevId.trim() || undefined,
         phone: editingEmp.phone || undefined,
         shiftId: editShiftId || null,
-        departmentTitle: editDeptId.trim() || undefined,
+        departmentTitle: editDeptId.trim(),
         designationTitle: editDesig.trim() || undefined,
-        reportingManager: editManagerId.trim() || undefined,
+        reportingManagerId: editManagerId ? editManagerId : null,
         workLocationType: editAttType === 'gps' ? 'OFF_SITE' : 'ON_SITE',
         employmentType: editAttType === 'gps' ? 'FIELD' : 'OFFICE',
       };
@@ -673,32 +722,85 @@ export default function EmployeesPage() {
         </button>
       </div>
 
-      {/* Bulk Shift Bar (When selected) */}
+      {/* Bulk Actions Bar (When selected) */}
       {selectedIds.length > 0 && (
-        <div className="flex items-center gap-3 p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs">
-          <span className="font-bold text-indigo-900">{selectedIds.length} selected</span>
-          <span className="text-indigo-600">→ assign to shift:</span>
-          <select
-            value={bulkShiftId}
-            onChange={(e) => setBulkShiftId(e.target.value)}
-            className="px-2 py-1 rounded-lg border border-indigo-200 bg-white text-slate-800 text-xs"
-          >
-            <option value="">— Standard Hours (09:00 AM – 05:30 PM) —</option>
-            {shifts.map((s) => (
-              <option key={s.id} value={s.id}>{s.name} ({s.startTime} – {s.endTime})</option>
-            ))}
-          </select>
-          <button
-            onClick={handleBulkAssignShift}
-            className="px-3 py-1 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-500"
-          >
-            Assign
-          </button>
+        <div className="flex flex-wrap items-center gap-3 p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs">
+          <span className="font-bold text-indigo-900 bg-white px-2.5 py-1 rounded-lg border border-indigo-200">
+            {selectedIds.length} selected
+          </span>
+
+          {/* Bulk Shift */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-indigo-700 font-medium">Shift:</span>
+            <select
+              value={bulkShiftId}
+              onChange={(e) => setBulkShiftId(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-indigo-200 bg-white text-slate-800 text-xs"
+            >
+              <option value="">— Standard Hours (09:00 AM – 05:30 PM) —</option>
+              {shifts.map((s) => (
+                <option key={s.id} value={s.id}>{s.name} ({s.startTime} – {s.endTime})</option>
+              ))}
+            </select>
+            <button
+              onClick={handleBulkAssignShift}
+              className="px-2.5 py-1 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-500"
+            >
+              Assign Shift
+            </button>
+          </div>
+
+          <span className="hidden sm:inline text-indigo-300">|</span>
+
+          {/* Bulk Reporting Manager (HR Only) */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-indigo-700 font-medium">Reporting Manager:</span>
+            <select
+              value={bulkManagerId}
+              onChange={(e) => setBulkManagerId(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-indigo-200 bg-white text-slate-800 text-xs max-w-[220px]"
+            >
+              <option value="">— Clear Reporting Manager —</option>
+              {employees.map((emp: any) => (
+                <option key={emp.id} value={emp.id}>
+                  {`${emp.firstName || ''} ${emp.lastName || ''}`.trim()} ({emp.employeeCode})
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={handleBulkAssignManager}
+              className="px-2.5 py-1 bg-purple-600 text-white font-semibold rounded-lg hover:bg-purple-500"
+            >
+              Assign Manager
+            </button>
+          </div>
+
+          <span className="hidden sm:inline text-indigo-300">|</span>
+
+          {/* Bulk Department */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-indigo-700 font-medium">Department:</span>
+            <input
+              type="text"
+              list="departments-list"
+              placeholder="e.g. Admissions"
+              value={bulkDeptTitle}
+              onChange={(e) => setBulkDeptTitle(e.target.value)}
+              className="px-2 py-1 rounded-lg border border-indigo-200 bg-white text-slate-800 text-xs w-36"
+            />
+            <button
+              onClick={handleBulkAssignDepartment}
+              className="px-2.5 py-1 bg-emerald-600 text-white font-semibold rounded-lg hover:bg-emerald-500"
+            >
+              Assign Dept
+            </button>
+          </div>
+
           <button
             onClick={() => setSelectedIds([])}
-            className="px-2.5 py-1 text-slate-500 hover:text-slate-800"
+            className="ml-auto px-2.5 py-1 text-slate-500 hover:text-slate-800 font-medium"
           >
-            Clear
+            Clear Selection
           </button>
         </div>
       )}
@@ -928,14 +1030,18 @@ export default function EmployeesPage() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Reporting Manager</label>
-                  <input
-                    type="text"
-                    list="employee-managers-list"
-                    placeholder="Select or enter Manager Code/Name"
+                  <select
                     value={fManager}
                     onChange={(e) => setFManager(e.target.value)}
-                    className="w-full p-2.5 rounded-xl border border-slate-200"
-                  />
+                    className="w-full p-2.5 rounded-xl border border-slate-200 bg-white"
+                  >
+                    <option value="">— None —</option>
+                    {employees.map((emp: any) => (
+                      <option key={emp.id} value={emp.id}>
+                        {`${emp.firstName || ''} ${emp.lastName || ''}`.trim()} ({emp.employeeCode}){emp.designation?.title ? ` — ${emp.designation.title}` : ''}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Email</label>
@@ -1131,14 +1237,20 @@ export default function EmployeesPage() {
 
               <div>
                 <label className="block font-medium text-slate-700 mb-1">Reporting Manager</label>
-                <input
-                  type="text"
-                  list="employee-managers-list"
-                  placeholder="Select or enter Manager Code/Name"
+                <select
                   value={editManagerId}
                   onChange={(e) => setEditManagerId(e.target.value)}
-                  className="w-full p-2 rounded-xl border border-slate-200"
-                />
+                  className="w-full p-2 rounded-xl border border-slate-200 bg-white"
+                >
+                  <option value="">— No Reporting Manager —</option>
+                  {employees
+                    .filter((emp: any) => emp.id !== editingEmp?.id)
+                    .map((emp: any) => (
+                      <option key={emp.id} value={emp.id}>
+                        {`${emp.firstName || ''} ${emp.lastName || ''}`.trim()} ({emp.employeeCode}){emp.designation?.title ? ` — ${emp.designation.title}` : ''}
+                      </option>
+                    ))}
+                </select>
               </div>
 
               {/* Facial Enrolment Card */}

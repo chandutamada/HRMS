@@ -20,8 +20,8 @@ export class CalendarService {
       user.activeCompanyId ||
       (user.isSuperAdmin ? undefined : user.companyId);
 
-    const startDate = new Date(params.year, params.month - 1, 1);
-    const endDate = new Date(params.year, params.month, 0);
+    const startDate = new Date(Date.UTC(params.year, params.month - 1, 1));
+    const endDate = new Date(Date.UTC(params.year, params.month, 0));
 
     switch (params.type) {
       case 'Holidays': {
@@ -95,8 +95,8 @@ export class CalendarService {
     const targetCompanyId = companyId || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
     const targetYear = year || new Date().getFullYear();
 
-    const startDate = new Date(targetYear, 0, 1);
-    const endDate = new Date(targetYear, 11, 31);
+    const startDate = new Date(Date.UTC(targetYear, 0, 1));
+    const endDate = new Date(Date.UTC(targetYear, 11, 31));
 
     const holidays = await this.prisma.holiday.findMany({
       where: {

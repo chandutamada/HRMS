@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../widgets/change_password_dialog.dart';
 import 'login_screen.dart';
@@ -203,12 +204,13 @@ class MoreTab extends StatelessWidget {
               const SizedBox(height: 16),
 
               // Menu list
-              _buildMenuItem(Icons.description_outlined, 'My Payslips', () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const PayslipsScreen()),
-                );
-              }),
+              if (!CompanyUtils.isCenturionAdmissionStaff(userData))
+                _buildMenuItem(Icons.description_outlined, 'My Payslips', () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const PayslipsScreen()),
+                  );
+                }),
               _buildMenuItem(Icons.campaign_outlined, 'Company Circulars', () => _showCircularsModal(context)),
               _buildMenuItem(Icons.privacy_tip_outlined, 'Location Privacy Notice', () => _showPrivacyNotice(context)),
               _buildMenuItem(Icons.support_agent_outlined, 'Helpdesk & Support', () {

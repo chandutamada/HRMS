@@ -6,7 +6,6 @@ import 'package:geolocator/geolocator.dart';
 import '../services/api_service.dart';
 import '../services/location_service.dart';
 import '../services/tracking_service.dart';
-import '../services/traccar_service.dart';
 import '../widgets/face_capture_dialog.dart';
 
 class AttendanceTab extends StatefulWidget {
