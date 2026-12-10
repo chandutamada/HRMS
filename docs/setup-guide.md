@@ -28,17 +28,19 @@ Ensure the root `.env` or `apps/api/.env` has the following keys:
 
 ```env
 # Database Connection (MySQL 8.4 LTS)
-DATABASE_URL="mysql://root:Chanduu%40444444@localhost:3306/hrms_db?schema=public&connection_limit=10"
+DATABASE_URL="mysql://<DB_USER>:<DB_PASSWORD>@localhost:3306/hrms_db?connection_limit=10"
 
 # Server Port & Host
 PORT=4000
 NODE_ENV=development
 
-# JWT Authentication
-JWT_ACCESS_SECRET="hrms_super_secret_jwt_access_key_2026_production"
-JWT_ACCESS_EXPIRES_IN="15m"
-JWT_REFRESH_SECRET="hrms_super_secret_jwt_refresh_key_2026_production"
-JWT_REFRESH_EXPIRES_IN="7d"
+# JWT Authentication (Generate with: openssl rand -hex 64)
+JWT_SECRET="<GENERATE_64_BYTE_HEX_SECRET>"
+JWT_EXPIRES_IN="15m"
+JWT_REFRESH_SECRET="<GENERATE_64_BYTE_HEX_REFRESH_SECRET>"
+JWT_REFRESH_EXPIRES_IN="90d"
+GOOGLE_CLIENT_ID="<YOUR_GOOGLE_OAUTH_CLIENT_ID>"
+TRACCAR_WEBHOOK_SECRET="<GENERATE_RANDOM_WEBHOOK_SECRET>"
 
 # CORS Allowed Origins
 CORS_ORIGINS="http://localhost:3000,http://127.0.0.1:3000"

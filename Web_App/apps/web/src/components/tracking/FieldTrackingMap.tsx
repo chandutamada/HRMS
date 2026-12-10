@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { io, Socket } from 'socket.io-client';
+import { api } from '@/lib/api';
 import {
   Navigation,
   Gauge,
@@ -171,10 +172,11 @@ export default function FieldTrackingMap({
       if (!initialEmployeeId) return;
       try {
         const todayStr = new Date().toISOString().split('T')[0];
-        const res = await fetch(`/api/tracking/history?employeeCode=${encodeURIComponent(initialEmployeeId)}&date=${todayStr}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.waypoints && data.waypoints.length > 0) {
+        const data = await api.get<any>('/tracking/history', {
+          employeeCode: initialEmployeeId,
+          date: todayStr,
+        });
+        if (data?.waypoints && data.waypoints.length > 0) {
             const pts: Array<[number, number]> = data.waypoints.map((w: any) => [w.lat, w.lng]);
             rawWaypointsRef.current = pts;
             const last = pts[pts.length - 1];
@@ -232,7 +234,6 @@ export default function FieldTrackingMap({
               stopMarkersRef.current.push(sm);
             });
           }
-        }
       } catch (err) {
         console.warn('[FieldTrackingMap] Failed to load day route history:', err);
       }

@@ -9,10 +9,19 @@ import {
   ConnectedSocket,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { Logger, UseGuards } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
 import { TrackingService } from './tracking.service';
 import { PrismaService } from '../prisma/prisma.service';
+
+function parseCorsOrigins(): string[] {
+  const raw = process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || '';
+  return raw
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+}
 
 /**
  * TrackingGateway — Socket.io WebSocket gateway for real-time employee tracking.
@@ -31,7 +40,13 @@ import { PrismaService } from '../prisma/prisma.service';
  */
 @WebSocketGateway({
   cors: {
-    origin: true,
+    origin: (origin, callback) => {
+      const allowed = parseCorsOrigins();
+      if (!origin || allowed.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error('Origin not allowed by CORS'), false);
+    },
     credentials: true,
   },
   namespace: '/tracking',
@@ -55,6 +70,7 @@ export class TrackingGateway
     private readonly trackingService: TrackingService,
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
   ) {}
 
   afterInit(server: Server) {
@@ -78,30 +94,21 @@ export class TrackingGateway
       }
 
       if (!token) {
-        // Fallback: allow read-only HR monitoring connection for dashboards
-        this.logger.log(`Dashboard client ${client.id} connected without token — granted monitoring access`);
-        this.connectedClients.set(client.id, {
-          userId: 'dashboard-guest',
-          role: 'HR',
-        });
-        client.join('hr:live_tracking');
-        client.join('company_default');
+        client.emit('auth_error', { message: 'Authentication token required' });
+        client.disconnect(true);
         return;
       }
 
       let payload: any;
       try {
+        const jwtSecret = this.configService.getOrThrow<string>('JWT_SECRET');
         payload = this.jwtService.verify(token, {
-          secret: process.env.JWT_SECRET,
+          secret: jwtSecret,
         });
       } catch (err: any) {
-        this.logger.warn(`Token verification failed for ${client.id}: ${err.message} — granting read-only monitoring`);
-        this.connectedClients.set(client.id, {
-          userId: 'dashboard-guest',
-          role: 'HR',
-        });
-        client.join('hr:live_tracking');
-        client.join('company_default');
+        this.logger.warn(`Token verification failed for ${client.id}: ${err.message}`);
+        client.emit('auth_error', { message: 'Invalid or expired JWT token' });
+        client.disconnect(true);
         return;
       }
 
@@ -116,18 +123,18 @@ export class TrackingGateway
         },
       });
 
-      if (!user) {
-        client.emit('auth_error', { message: 'User not found' });
+      if (!user || user.status !== 'ACTIVE') {
+        client.emit('auth_error', { message: 'User not found or inactive' });
         client.disconnect(true);
         return;
       }
 
       const roleNames = user.roles.map((r) => r.role.name);
+      const isSuperAdmin = user.isSuperAdmin || roleNames.includes('SUPER_ADMIN');
       const isHr =
-        user.isSuperAdmin ||
+        isSuperAdmin ||
         roleNames.includes('HR_ADMIN') ||
-        roleNames.includes('HR_MANAGER') ||
-        roleNames.includes('SUPER_ADMIN');
+        roleNames.includes('HR_MANAGER');
 
       const clientInfo = {
         userId,
@@ -138,12 +145,20 @@ export class TrackingGateway
 
       this.connectedClients.set(client.id, clientInfo);
 
-      // HR clients join a dedicated room so we can broadcast stats to them
+      if (user.companyId) {
+        client.join(`company:${user.companyId}`);
+      }
+
+      // HR clients join only their own company's HR room (Super Admin also joins hr:super_admin)
       if (isHr) {
-        client.join(`hr:${user.companyId}`);
-        client.join('hr:live_tracking');
+        if (user.companyId) {
+          client.join(`hr:${user.companyId}`);
+        }
+        if (isSuperAdmin) {
+          client.join('hr:super_admin');
+        }
         this.logger.log(
-          `HR client connected: ${user.email} [${client.id}] (joined hr:${user.companyId} and hr:live_tracking)`,
+          `HR client connected: ${user.email} [${client.id}] (joined hr:${user.companyId || 'super_admin'})`,
         );
       } else {
         // Employee joins their personal room
@@ -153,8 +168,8 @@ export class TrackingGateway
         );
 
         // Notify HR that this employee is now online
-        if (user.employee) {
-          this.server.to(`hr:${user.companyId}`).emit('employee_online', {
+        if (user.employee && user.companyId) {
+          this.server.to(`hr:${user.companyId}`).to('hr:super_admin').emit('employee_online', {
             employeeId: user.employee.id,
             userId,
             fullName: `${user.employee.firstName} ${user.employee.lastName}`,
@@ -265,11 +280,13 @@ export class TrackingGateway
         timestamp: new Date().toISOString(),
       };
 
-      // Immediately broadcast updated location to all HR clients in company & hr:live_tracking room
-      this.server.to(`hr:${info.companyId}`).to('hr:live_tracking').emit('employee_location_updated', locationPayload);
-      this.server.to(`hr:${info.companyId}`).to('hr:live_tracking').emit('track:location_update', locationPayload);
+      // Immediately broadcast updated location strictly to the employee's company HR room and Super Admin room
+      if (info.companyId) {
+        this.server.to(`hr:${info.companyId}`).to('hr:super_admin').emit('employee_location_updated', locationPayload);
+        this.server.to(`hr:${info.companyId}`).to('hr:super_admin').emit('track:location_update', locationPayload);
+      }
 
-      // Emit field-tracking event via Socket.io containing: { employeeId, latitude, longitude, speed, battery, timestamp }
+      // Emit field-tracking event via Socket.io scoped to company HR room
       const fieldTrackingPayload = {
         employeeId: info.employeeId,
         latitude: dto.latitude,
@@ -278,11 +295,9 @@ export class TrackingGateway
         battery: dto.batteryLevel ?? 100,
         timestamp: new Date().toISOString(),
       };
-      this.server.emit('field-tracking', fieldTrackingPayload);
       if (info.companyId) {
-        this.server.to(`hr:${info.companyId}`).emit('field-tracking', fieldTrackingPayload);
+        this.server.to(`hr:${info.companyId}`).to('hr:super_admin').emit('field-tracking', fieldTrackingPayload);
       }
-      this.server.to('hr:live_tracking').emit('field-tracking', fieldTrackingPayload);
 
       // If breach detected during working hours outside lunch break, fire dedicated event
       if (
@@ -359,17 +374,23 @@ export class TrackingGateway
    * Push a field tracking ping to connected clients.
    * Emits field-tracking event with { employeeId, latitude, longitude, speed, battery, timestamp }.
    */
-  broadcastFieldTracking(payload: {
-    employeeId?: string;
-    latitude: number;
-    longitude: number;
-    speed?: number;
-    battery?: number;
-    timestamp?: string;
-  }) {
+  broadcastFieldTracking(
+    payload: {
+      employeeId?: string;
+      latitude: number;
+      longitude: number;
+      speed?: number;
+      battery?: number;
+      timestamp?: string;
+    },
+    companyId?: string | null,
+  ) {
     if (!this.server) return;
-    this.server.emit('field-tracking', payload);
-    this.server.to('hr:live_tracking').emit('field-tracking', payload);
+    if (companyId) {
+      this.server.to(`hr:${companyId}`).to('hr:super_admin').emit('field-tracking', payload);
+    } else {
+      this.server.to('hr:super_admin').emit('field-tracking', payload);
+    }
   }
 
   /**
@@ -377,10 +398,10 @@ export class TrackingGateway
    * Called by TrackingService after updateLiveLocation completes.
    */
   broadcastLocationUpdate(companyId: string, payload: object) {
-    if (!this.server) return;
-    this.server.to(`hr:${companyId}`).to('hr:live_tracking').emit('employee_location_updated', payload);
-    this.server.to(`hr:${companyId}`).to('hr:live_tracking').emit('track:location_update', payload);
-    this.server.to(`hr:${companyId}`).to('hr:live_tracking').emit('attendance:update', payload);
+    if (!this.server || !companyId) return;
+    this.server.to(`hr:${companyId}`).to('hr:super_admin').emit('employee_location_updated', payload);
+    this.server.to(`hr:${companyId}`).to('hr:super_admin').emit('track:location_update', payload);
+    this.server.to(`hr:${companyId}`).to('hr:super_admin').emit('attendance:update', payload);
   }
 
   // ─── Private helpers ─────────────────────────────────────────────────────────

@@ -5,6 +5,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { io, Socket } from 'socket.io-client';
 import { MapPin, Navigation, Clock, Battery, Activity } from 'lucide-react';
+import { api } from '@/lib/api';
 
 interface StopItem {
   index: number;
@@ -94,11 +95,11 @@ export default function FieldTrackingView({
     async function loadHistory() {
       setIsLoading(true);
       try {
-        const res = await fetch(
-          `/api/tracking/history?employeeCode=${encodeURIComponent(employeeCode)}&date=${selectedDate}`
-        );
-        if (res.ok) {
-          const data = await res.json();
+        const data = await api.get<any>('/tracking/history', {
+          employeeCode,
+          date: selectedDate,
+        });
+        if (data) {
           const waypoints: Array<[number, number]> = (data.waypoints || []).map((w: any) => [w.lat, w.lng]);
           const loadedStops: StopItem[] = data.stops || [];
 

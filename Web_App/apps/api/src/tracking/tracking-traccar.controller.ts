@@ -1,10 +1,29 @@
-import { Controller, Post, Get, Body, Query, Logger } from '@nestjs/common';
-import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import {
+  Controller,
+  Post,
+  Get,
+  Body,
+  Query,
+  Headers,
+  Logger,
+  UseGuards,
+  UnauthorizedException,
+  ForbiddenException,
+} from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import * as crypto from 'crypto';
 import { TrackingGateway } from './tracking.gateway';
 import { PrismaService } from '../prisma/prisma.service';
+import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../common/guards/roles.guard';
+import { Roles } from '../common/decorators/roles.decorator';
+import { CurrentUser, AuthenticatedUser } from '../common/decorators/current-user.decorator';
+import { Public } from '../common/decorators/public.decorator';
 
 @ApiTags('Traccar GPS Integration')
 @Controller('tracking')
+@UseGuards(JwtAuthGuard, RolesGuard)
+@ApiBearerAuth()
 export class TrackingTraccarController {
   private readonly logger = new Logger(TrackingTraccarController.name);
 
@@ -13,12 +32,38 @@ export class TrackingTraccarController {
     private readonly gateway: TrackingGateway,
   ) {}
 
+  private verifyWebhookSecret(providedSecret?: string) {
+    const expectedSecret = process.env.TRACCAR_WEBHOOK_SECRET;
+    if (!expectedSecret || !providedSecret) {
+      throw new UnauthorizedException('Invalid or missing Traccar webhook secret');
+    }
+
+    const expectedBuf = Buffer.from(expectedSecret, 'utf8');
+    const providedBuf = Buffer.from(providedSecret, 'utf8');
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      throw new UnauthorizedException('Invalid or missing Traccar webhook secret');
+    }
+  }
+
   /**
    * 1. Ingest Webhook forwarded from Traccar
    */
+  @Public()
   @Post('traccar-webhook')
   @ApiOperation({ summary: 'Ingest real-time GPS telemetry forwarded from Traccar engine' })
-  async handleTraccarWebhook(@Query() query: any, @Body() body: any) {
+  async handleTraccarWebhook(
+    @Query() query: any,
+    @Body() body: any,
+    @Headers('x-traccar-webhook-secret') webhookSecretHeader?: string,
+    @Headers('x-webhook-secret') altWebhookSecret?: string,
+    @Headers('authorization') authHeader?: string,
+  ) {
+    const bearerSecret = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    this.verifyWebhookSecret(webhookSecretHeader || altWebhookSecret || bearerSecret);
+
     const payload = Object.keys(query).length > 0 ? query : body;
     const deviceId = payload.deviceId || payload.device?.uniqueId || payload.uniqueId || payload.id;
     if (!deviceId) return { status: 'ignored_no_device_id' };
@@ -87,23 +132,19 @@ export class TrackingTraccarController {
       });
     } catch (_) {}
 
-    // Broadcast over WebSocket (field-tracking and employee_location_updated)
+    // Broadcast over WebSocket scoped strictly to employee's company HR room and Super Admin room
     try {
-      if (this.gateway?.server) {
-        if (employee.companyId) {
-          this.gateway.server.to(`company_${employee.companyId}`).emit('field-tracking', telemetry);
-          this.gateway.server.to(`company_${employee.companyId}`).emit('employee_location_updated', {
-            employeeId: employee.id,
-            latitude: lat,
-            longitude: lon,
-            speed: speedKmh,
-            heading: bearing,
-            batteryLevel: battery,
-            timestamp: timestampStr,
-          });
-        }
-        // Also emit to default namespace for compatibility
-        this.gateway.server.emit('field-tracking', telemetry);
+      if (this.gateway?.server && employee.companyId) {
+        this.gateway.server.to(`hr:${employee.companyId}`).to('hr:super_admin').emit('field-tracking', telemetry);
+        this.gateway.server.to(`hr:${employee.companyId}`).to('hr:super_admin').emit('employee_location_updated', {
+          employeeId: employee.id,
+          latitude: lat,
+          longitude: lon,
+          speed: speedKmh,
+          heading: bearing,
+          batteryLevel: battery,
+          timestamp: timestampStr,
+        });
       }
     } catch (err: any) {
       this.logger.warn(`Failed to broadcast Traccar telemetry: ${err.message}`);
@@ -117,20 +158,24 @@ export class TrackingTraccarController {
    * Merges stops and transit legs into a detailed chronological timeline.
    */
   @Get('history')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @ApiOperation({ summary: 'Fetch road waypoints, polylines, and detailed stop/trip timeline for an employee' })
   async getTrackingHistory(
+    @CurrentUser() user: AuthenticatedUser,
     @Query('employeeCode') employeeCode: string,
     @Query('date') dateStr?: string, // YYYY-MM-DD
   ) {
     const targetDate = dateStr || new Date().toISOString().split('T')[0];
     const traccarHost = process.env.TRACCAR_HOST || 'http://127.0.0.1:8082';
-    const authHeader = {
-      Authorization:
-        'Basic ' +
-        Buffer.from(
-          `${process.env.TRACCAR_USER || 'admin'}:${process.env.TRACCAR_PASS || 'admin'}`,
-        ).toString('base64'),
-    };
+    const traccarUser = process.env.TRACCAR_USER;
+    const traccarPass = process.env.TRACCAR_PASS;
+    const authHeader =
+      traccarUser && traccarPass
+        ? {
+            Authorization:
+              'Basic ' + Buffer.from(`${traccarUser}:${traccarPass}`).toString('base64'),
+          }
+        : null;
 
     const fromIso = `${targetDate}T00:00:00Z`;
     const toIso = `${targetDate}T23:59:59Z`;
@@ -146,12 +191,21 @@ export class TrackingTraccarController {
       },
     });
 
+    if (employee && !user.isSuperAdmin && !user.roles?.includes('SUPER_ADMIN')) {
+      if (employee.companyId !== user.companyId) {
+        throw new ForbiddenException('Access denied to another company tracking history');
+      }
+    }
+
     const isPunchedIn = Boolean(
       employee?.liveLocation &&
       Date.now() - new Date(employee.liveLocation.updatedAt).getTime() < 12 * 60 * 60 * 1000,
     );
 
     try {
+      if (!authHeader) {
+        throw new Error('Traccar credentials not configured');
+      }
       // 1. Resolve Device in Traccar
       const deviceRes = await fetch(
         `${traccarHost}/api/devices?uniqueId=${encodeURIComponent(employeeCode)}`,
@@ -362,19 +416,26 @@ export class TrackingTraccarController {
 
     // Fallback: Query internal Database AttendanceEvents / Checkpoints
     try {
-      const employee = await this.prisma.employee.findFirst({
-        where: { employeeCode },
-        select: { id: true },
-      });
+      const fallbackEmployee =
+        employee ||
+        (await this.prisma.employee.findFirst({
+          where: {
+            OR: [{ employeeCode }, { id: employeeCode }],
+            ...(!user.isSuperAdmin && !user.roles?.includes('SUPER_ADMIN')
+              ? { companyId: user.companyId || undefined }
+              : {}),
+          },
+          select: { id: true, companyId: true },
+        }));
 
-      if (!employee) return { success: false, waypoints: [], stops: [] };
+      if (!fallbackEmployee) return { success: false, waypoints: [], stops: [] };
 
       const startDay = new Date(`${targetDate}T00:00:00.000Z`);
       const endDay = new Date(`${targetDate}T23:59:59.999Z`);
 
       const events = await this.prisma.attendanceEvent.findMany({
         where: {
-          employeeId: employee.id,
+          employeeId: fallbackEmployee.id,
           timestamp: { gte: startDay, lte: endDay },
         },
         orderBy: { timestamp: 'asc' },

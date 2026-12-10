@@ -75,8 +75,11 @@ export class OfficesController {
   @ApiOperation({
     summary: 'Test Haversine distance validation against office coordinates',
   })
-  testDistance(@Body() dto: TestGeofenceDistanceDto) {
-    return this.officesService.testDistance(dto);
+  testDistance(
+    @Body() dto: TestGeofenceDistanceDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.officesService.testDistance(dto, user);
   }
 
   @Post(':id/assign-me')

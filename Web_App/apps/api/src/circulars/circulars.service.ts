@@ -95,14 +95,19 @@ export class CircularsService {
           published_at: circular.publishedAt,
           requires_acknowledgement: circular.requiresAcknowledgement,
         };
-        this.trackingGateway.server?.emit('circular:new', payload);
-        this.trackingGateway.server?.emit('notification:new', {
+        const notifPayload = {
           title: `New Circular: ${circular.title}`,
           message: circular.content.slice(0, 150),
           type: 'CIRCULAR',
           referenceId: circular.id,
           created_at: new Date().toISOString(),
-        });
+        };
+        let targetRoom = this.trackingGateway.server?.to('hr:super_admin');
+        for (const comp of companies) {
+          targetRoom = targetRoom?.to(`company:${comp.id}`);
+        }
+        targetRoom?.emit('circular:new', payload);
+        targetRoom?.emit('notification:new', notifPayload);
       } catch (_) {}
     }
 
@@ -211,6 +216,12 @@ export class CircularsService {
 
     if (!circular) {
       throw new NotFoundException('Circular not found');
+    }
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const isTargeted = circular.targetCompanies.some((tc) => tc.companyId === user.companyId);
+    if (!isSuperAdmin && !isTargeted) {
+      throw new ForbiddenException('Access denied to circular statistics for another company');
     }
 
     const targetCompanyIds = circular.targetCompanies.map((t) => t.companyId);

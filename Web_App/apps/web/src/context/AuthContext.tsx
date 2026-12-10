@@ -81,7 +81,7 @@ interface AuthContextType {
   companies: Company[];
   isLoading: boolean;
   login: (identifier: string, password: string) => Promise<void>;
-  loginWithGoogle: (email: string) => Promise<void>;
+  loginWithGoogle: (idToken: string) => Promise<void>;
   logout: () => void;
   switchCompany: (company: Company | null) => void;
 }
@@ -183,10 +183,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     router.push('/dashboard');
   };
 
-  const loginWithGoogle = async (email: string) => {
+  const loginWithGoogle = async (idToken: string) => {
     const res = await api.post<{ user: User; tokens: { accessToken: string; refreshToken: string } }>(
       '/auth/google',
-      { email },
+      { idToken },
     );
 
     localStorage.setItem('hrms_token', res.tokens.accessToken);

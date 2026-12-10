@@ -32,6 +32,56 @@ class ApiClient {
     }
   }
 
+  private refreshPromise: Promise<boolean> | null = null;
+
+  private async tryRefreshToken(): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+    const refreshToken = localStorage.getItem('hrms_refresh_token');
+    if (!refreshToken) return false;
+
+    if (!this.refreshPromise) {
+      this.refreshPromise = (async () => {
+        try {
+          const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken }),
+          });
+          if (!res.ok) return false;
+          const json = await res.json().catch(() => null);
+          const data = json?.data ?? json;
+          if (!data?.accessToken) return false;
+          localStorage.setItem('hrms_token', data.accessToken);
+          if (data.refreshToken) {
+            localStorage.setItem('hrms_refresh_token', data.refreshToken);
+          }
+          return true;
+        } catch {
+          return false;
+        } finally {
+          this.refreshPromise = null;
+        }
+      })();
+    }
+
+    return this.refreshPromise;
+  }
+
+  private async fetchWithRefresh(
+    url: string,
+    buildInit: () => RequestInit,
+    endpoint: string,
+  ): Promise<Response> {
+    let res = await this.safeFetch(url, buildInit());
+    if (res.status === 401 && !endpoint.startsWith('/auth/')) {
+      const refreshed = await this.tryRefreshToken();
+      if (refreshed) {
+        res = await this.safeFetch(url, buildInit());
+      }
+    }
+    return res;
+  }
+
   async get<T = any>(endpoint: string, params?: Record<string, any>): Promise<T> {
     const url = new URL(`${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`);
     if (params) {
@@ -42,59 +92,83 @@ class ApiClient {
       });
     }
 
-    const res = await this.safeFetch(url.toString(), {
-      method: 'GET',
-      headers: this.getHeaders(),
-    });
+    const res = await this.fetchWithRefresh(
+      url.toString(),
+      () => ({
+        method: 'GET',
+        headers: this.getHeaders(),
+      }),
+      endpoint,
+    );
 
     return this.handleResponse<T>(res);
   }
 
   async post<T = any>(endpoint: string, body?: any): Promise<T> {
-    const res = await this.safeFetch(`${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`, {
-      method: 'POST',
-      headers: this.getHeaders(),
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const res = await this.fetchWithRefresh(
+      `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`,
+      () => ({
+        method: 'POST',
+        headers: this.getHeaders(),
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      endpoint,
+    );
 
     return this.handleResponse<T>(res);
   }
 
   async put<T = any>(endpoint: string, body?: any): Promise<T> {
-    const res = await this.safeFetch(`${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`, {
-      method: 'PUT',
-      headers: this.getHeaders(),
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const res = await this.fetchWithRefresh(
+      `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`,
+      () => ({
+        method: 'PUT',
+        headers: this.getHeaders(),
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      endpoint,
+    );
 
     return this.handleResponse<T>(res);
   }
 
   async patch<T = any>(endpoint: string, body?: any): Promise<T> {
-    const res = await this.safeFetch(`${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`, {
-      method: 'PATCH',
-      headers: this.getHeaders(),
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const res = await this.fetchWithRefresh(
+      `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`,
+      () => ({
+        method: 'PATCH',
+        headers: this.getHeaders(),
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      endpoint,
+    );
 
     return this.handleResponse<T>(res);
   }
 
   async delete<T = any>(endpoint: string, body?: any): Promise<T> {
-    const res = await this.safeFetch(`${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`, {
-      method: 'DELETE',
-      headers: this.getHeaders(),
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const res = await this.fetchWithRefresh(
+      `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`,
+      () => ({
+        method: 'DELETE',
+        headers: this.getHeaders(),
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      endpoint,
+    );
 
     return this.handleResponse<T>(res);
   }
 
   async download(endpoint: string): Promise<Blob> {
-    const res = await this.safeFetch(`${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`, {
-      method: 'GET',
-      headers: this.getHeaders(),
-    });
+    const res = await this.fetchWithRefresh(
+      `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`,
+      () => ({
+        method: 'GET',
+        headers: this.getHeaders(),
+      }),
+      endpoint,
+    );
 
     if (!res.ok) {
       throw new Error(`Download failed with status ${res.status}`);
@@ -106,6 +180,7 @@ class ApiClient {
   private async handleResponse<T>(res: Response): Promise<T> {
     if (res.status === 401 && typeof window !== 'undefined') {
       localStorage.removeItem('hrms_token');
+      localStorage.removeItem('hrms_refresh_token');
       localStorage.removeItem('hrms_user');
       if (!window.location.pathname.includes('/login')) {
         window.location.href = '/login';

@@ -1,9 +1,23 @@
-import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
+import { Injectable, CanActivate, ExecutionContext, ForbiddenException, Optional } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { AuthenticatedUser } from '../decorators/current-user.decorator';
+import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 
 @Injectable()
 export class CompanyIsolationGuard implements CanActivate {
+  constructor(@Optional() private readonly reflector?: Reflector) {}
+
   canActivate(context: ExecutionContext): boolean {
+    if (this.reflector) {
+      const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
+        context.getHandler(),
+        context.getClass(),
+      ]);
+      if (isPublic) {
+        return true;
+      }
+    }
+
     const request = context.switchToHttp().getRequest();
     const user = request.user as AuthenticatedUser;
 
@@ -11,10 +25,10 @@ export class CompanyIsolationGuard implements CanActivate {
       throw new ForbiddenException('User session required for company authorization');
     }
 
-    // Super Admin can access all companies
-    if (user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN') || user.roles?.includes('HR_ADMIN')) {
+    // Only Super Admin can access across companies
+    if (user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN')) {
       const explicitCompany =
-        request.headers['x-company-id'] ||
+        request.headers?.['x-company-id'] ||
         request.query?.companyId ||
         request.params?.companyId ||
         request.body?.companyId;
@@ -36,9 +50,14 @@ export class CompanyIsolationGuard implements CanActivate {
       request.params?.companyId ||
       request.query?.companyId ||
       request.body?.companyId ||
-      request.headers['x-company-id'];
+      request.headers?.['x-company-id'];
 
-    if (requestedCompanyId && requestedCompanyId !== user.companyId) {
+    if (
+      requestedCompanyId &&
+      requestedCompanyId !== 'null' &&
+      requestedCompanyId !== 'undefined' &&
+      requestedCompanyId !== user.companyId
+    ) {
       throw new ForbiddenException(
         'Cross-company access violation. You are not authorized to view or mutate data for another company.',
       );

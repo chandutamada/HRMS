@@ -316,7 +316,7 @@ export class LeaveService {
     // Real-time broadcast to HR web dashboard
     if (this.trackingGateway && user.companyId) {
       try {
-        this.trackingGateway.server?.to(`hr:${user.companyId}`).to('hr:live_tracking').emit('leave:update', {
+        this.trackingGateway.server?.to(`hr:${user.companyId}`).to('hr:super_admin').emit('leave:update', {
           type: 'NEW_APPLICATION',
           applicationId: leaveApp.id,
           employeeId: leaveApp.employeeId,
@@ -507,13 +507,13 @@ export class LeaveService {
 
     if (this.trackingGateway && app.companyId) {
       try {
-        this.trackingGateway.server?.to(`hr:${app.companyId}`).to('hr:live_tracking').emit('leave:update', {
+        this.trackingGateway.server?.to(`hr:${app.companyId}`).to('hr:super_admin').emit('leave:update', {
           type: 'REVIEWED',
           applicationId: app.id,
           status: dto.status,
           employeeId: app.employeeId,
         });
-        this.trackingGateway.server?.emit(`employee:${app.employee.userId}:leave_status`, {
+        this.trackingGateway.server?.to(`employee:${app.employee.userId}`).emit(`employee:${app.employee.userId}:leave_status`, {
           type: 'LEAVE_STATUS_CHANGED',
           status: dto.status,
           leaveType: app.leaveType.name,
@@ -652,6 +652,18 @@ export class LeaveService {
     });
 
     if (!employee) throw new NotFoundException('Employee not found');
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && employee.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot view leave encashment estimate for another company');
+    }
+    const isHr =
+      isSuperAdmin ||
+      user.roles?.includes('HR_ADMIN') ||
+      user.roles?.includes('HR_MANAGER');
+    if (!isHr && employee.id !== user.employeeId) {
+      throw new ForbiddenException('You can only view your own leave encashment estimate');
+    }
 
     const currentYear = new Date().getFullYear();
     const elType = await this.prisma.leaveType.findFirst({

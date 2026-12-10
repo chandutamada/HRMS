@@ -537,6 +537,14 @@ export class TrackingService {
     const isOfficeHours = this.isWithinOfficeHours(undefined, startTime);
 
     return this.prisma.$transaction(async (tx) => {
+      const existingSession = await tx.trackingSession.findUnique({
+        where: { id: dto.id },
+        select: { userId: true },
+      });
+      if (existingSession && existingSession.userId !== user.id) {
+        throw new ForbiddenException('You are not authorized to modify this tracking session');
+      }
+
       // 1. Upsert TrackingSession
       const session = await tx.trackingSession.upsert({
         where: { id: dto.id },
@@ -687,6 +695,19 @@ export class TrackingService {
       throw new NotFoundException(`Tracking session ${sessionId} not found`);
     }
 
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const isHr =
+      isSuperAdmin ||
+      user.roles?.includes('HR_ADMIN') ||
+      user.roles?.includes('HR_MANAGER');
+
+    if (
+      session.userId !== user.id &&
+      !(isHr && (isSuperAdmin || session.companyId === user.companyId))
+    ) {
+      throw new ForbiddenException('You are not authorized to view this tracking session');
+    }
+
     return session;
   }
 
@@ -704,6 +725,11 @@ export class TrackingService {
 
     if (!employee) {
       throw new NotFoundException(`Employee with id ${employeeId} not found`);
+    }
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && employee.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot modify employee from another company');
     }
 
     const updated = await this.prisma.employee.update({
@@ -810,18 +836,23 @@ export class TrackingService {
    * HR Simulation endpoint to test geofence breach alert and live tracking
    */
   async simulateGeofenceBreach(targetEmployeeId?: string, user?: AuthenticatedUser) {
+    const isSuperAdmin = user?.isSuperAdmin || user?.roles?.includes('SUPER_ADMIN');
     let employee = null;
     if (targetEmployeeId) {
       employee = await this.prisma.employee.findUnique({
         where: { id: targetEmployeeId },
         include: { officeLocation: true, shift: true },
       });
+      if (employee && user && !isSuperAdmin && employee.companyId !== user.companyId) {
+        throw new ForbiddenException('Cannot simulate breach for another company');
+      }
     } else {
-      // Pick first on-site employee with an office
+      // Pick first on-site employee with an office within caller's company
       employee = await this.prisma.employee.findFirst({
         where: {
           workLocationType: WorkLocationType.ON_SITE,
           officeLocationId: { not: null },
+          ...(!isSuperAdmin && user?.companyId ? { companyId: user.companyId } : {}),
         },
         include: { officeLocation: true, shift: true },
       });
@@ -918,7 +949,7 @@ export class TrackingService {
   /**
    * Get formatted Google Maps Timeline data for an employee on a given date
    */
-  async getTimelineData(employeeId: string, dateStr?: string) {
+  async getTimelineData(employeeId: string, dateStr?: string, user?: AuthenticatedUser) {
     const employee = await this.prisma.employee.findUnique({
       where: { id: employeeId },
       include: {
@@ -931,6 +962,13 @@ export class TrackingService {
 
     if (!employee) {
       throw new NotFoundException(`Employee with ID ${employeeId} not found`);
+    }
+
+    if (user) {
+      const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+      if (!isSuperAdmin && employee.companyId !== user.companyId) {
+        throw new ForbiddenException('Access denied to another company employee timeline');
+      }
     }
 
     const targetDate = dateStr ? new Date(dateStr) : new Date();

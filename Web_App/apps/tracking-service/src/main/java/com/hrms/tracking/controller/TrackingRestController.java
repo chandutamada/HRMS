@@ -30,7 +30,16 @@ public class TrackingRestController {
      * Fetches the latest known location of all active field employees
      */
     @GetMapping({"/api/employees/live", "/api/tracking/employees/live"})
-    public ResponseEntity<List<EmployeeLiveDto>> getLiveEmployees() {
+    public ResponseEntity<List<EmployeeLiveDto>> getLiveEmployees(
+            @AuthenticationPrincipal AuthenticatedEmployee employee) {
+        if (employee == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        boolean isHr = employee.getRoles().stream()
+                .anyMatch(r -> r.equals("SUPER_ADMIN") || r.equals("HR_ADMIN") || r.equals("HR_MANAGER"));
+        if (!isHr) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         List<EmployeeLiveDto> liveEmployees = timelineService.getLiveEmployees();
         return ResponseEntity.ok(liveEmployees);
     }
@@ -46,12 +55,19 @@ public class TrackingRestController {
             @RequestParam(value = "date", required = false) String date,
             @AuthenticationPrincipal AuthenticatedEmployee employee) {
 
-        String targetUserId = userId != null ? userId : employeeId;
-        if (targetUserId == null && employee != null) {
-            targetUserId = employee.getUserId();
+        if (employee == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
-        if (targetUserId == null) {
-            targetUserId = "demo_field_worker";
+
+        boolean isHr = employee.getRoles().stream()
+                .anyMatch(r -> r.equals("SUPER_ADMIN") || r.equals("HR_ADMIN") || r.equals("HR_MANAGER"));
+
+        String targetUserId = (userId != null || employeeId != null)
+                ? (userId != null ? userId : employeeId)
+                : employee.getUserId();
+
+        if (!isHr && !employee.getUserId().equals(targetUserId)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
 
         TimelineResponseDto timeline = timelineService.getTimeline(targetUserId, date);
@@ -67,14 +83,11 @@ public class TrackingRestController {
             @Valid @RequestBody SessionSyncRequest request,
             @AuthenticationPrincipal AuthenticatedEmployee employee) {
 
-        AuthenticatedEmployee authEmp = employee != null ? employee : AuthenticatedEmployee.builder()
-                .userId(request.getId() != null ? request.getId() : "mobile_user")
-                .employeeId(request.getEmployeeId() != null ? request.getEmployeeId() : "EMP-001")
-                .username("Mobile Employee")
-                .roles(List.of("EMPLOYEE"))
-                .build();
+        if (employee == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
 
-        SessionSyncResponse response = syncService.syncSession(request, authEmp);
+        SessionSyncResponse response = syncService.syncSession(request, employee);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 }

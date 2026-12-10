@@ -106,8 +106,13 @@ export class HelpdeskService {
       throw new NotFoundException('Ticket not found');
     }
 
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && ticket.companyId !== user.companyId) {
+      throw new ForbiddenException('You do not have access to another company ticket');
+    }
+
     const isHrOrAdmin =
-      user.isSuperAdmin ||
+      isSuperAdmin ||
       user.roles.includes('HR_ADMIN') ||
       user.roles.includes('HR_MANAGER');
 
@@ -122,6 +127,20 @@ export class HelpdeskService {
     const ticket = await this.prisma.helpdeskTicket.findUnique({ where: { id } });
     if (!ticket) {
       throw new NotFoundException('Ticket not found');
+    }
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && ticket.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot comment on a ticket from another company');
+    }
+
+    const isHrOrAdmin =
+      isSuperAdmin ||
+      user.roles.includes('HR_ADMIN') ||
+      user.roles.includes('HR_MANAGER');
+
+    if (!isHrOrAdmin && ticket.employeeId !== user.employeeId) {
+      throw new ForbiddenException('You do not have access to this ticket');
     }
 
     return this.prisma.helpdeskMessage.create({

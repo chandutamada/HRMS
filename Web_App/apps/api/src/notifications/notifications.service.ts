@@ -117,9 +117,17 @@ export class NotificationsService {
       throw new BadRequestException('Title and message are required');
     }
 
-    const companyId = user.companyId;
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const companyId = isSuperAdmin ? user.activeCompanyId || user.companyId || null : user.companyId;
+    if (!isSuperAdmin && !companyId) {
+      throw new BadRequestException('Company context required to post feed');
+    }
+
     const users = await this.prisma.user.findMany({
-      where: { status: 'ACTIVE' },
+      where: {
+        status: 'ACTIVE',
+        ...(companyId ? { companyId } : {}),
+      },
       select: { id: true },
     });
 
@@ -151,8 +159,13 @@ export class NotificationsService {
           message: dto.message,
           created_at: new Date().toISOString(),
         };
-        this.trackingGateway.server?.emit('feed:new_post', payload);
-        this.trackingGateway.server?.emit('notification:new', payload);
+        if (companyId) {
+          this.trackingGateway.server?.to(`company:${companyId}`).to('hr:super_admin').emit('feed:new_post', payload);
+          this.trackingGateway.server?.to(`company:${companyId}`).to('hr:super_admin').emit('notification:new', payload);
+        } else {
+          this.trackingGateway.server?.to('hr:super_admin').emit('feed:new_post', payload);
+          this.trackingGateway.server?.to('hr:super_admin').emit('notification:new', payload);
+        }
       } catch (_) {}
     }
 
@@ -282,11 +295,16 @@ export class NotificationsService {
 
     if (this.trackingGateway) {
       try {
-        this.trackingGateway.server?.emit('thought:update', {
+        const thoughtPayload = {
           thought: dto.thought,
           author: dto.author || null,
           date: dto.date || new Date().toISOString().split('T')[0],
-        });
+        };
+        if (companyId) {
+          this.trackingGateway.server?.to(`company:${companyId}`).to('hr:super_admin').emit('thought:update', thoughtPayload);
+        } else {
+          this.trackingGateway.server?.to('hr:super_admin').emit('thought:update', thoughtPayload);
+        }
       } catch (_) {}
     }
 

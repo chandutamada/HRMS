@@ -44,30 +44,10 @@ export class ChangePasswordDto {
 
 export class GoogleLoginDto {
   @ApiProperty({
-    required: false,
     example: 'eyJhbGciOiJSUzI1NiIsImtpZCI6...',
     description: 'Google ID token from Google Sign-In client',
   })
-  @IsOptional()
+  @IsNotEmpty()
   @IsString()
-  idToken?: string;
-
-  @ApiProperty({
-    required: false,
-    example: 'employee@gramtarang.org',
-    description: 'Google authenticated email address',
-  })
-  @IsOptional()
-  @IsString()
-  email?: string;
-
-  @ApiProperty({ required: false, description: 'Google sub / unique user id' })
-  @IsOptional()
-  @IsString()
-  googleId?: string;
-
-  @ApiProperty({ required: false, description: 'Google display name' })
-  @IsOptional()
-  @IsString()
-  displayName?: string;
+  idToken: string;
 }

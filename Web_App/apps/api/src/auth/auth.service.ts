@@ -4,6 +4,8 @@ import {
   BadRequestException,
   NotFoundException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
@@ -14,16 +16,48 @@ import { PrismaService } from '../prisma/prisma.service';
 import { LoginDto, RefreshTokenDto, ChangePasswordDto, GoogleLoginDto } from './dto/auth.dto';
 import { AuthenticatedUser } from '../common/decorators/current-user.decorator';
 
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+
 @Injectable()
 export class AuthService {
+  private readonly failedLogins = new Map<string, { count: number; lockedUntil: number }>();
+
   constructor(
     private prisma: PrismaService,
     private jwtService: JwtService,
     private configService: ConfigService,
   ) {}
 
-  async login(dto: LoginDto) {
+  private getLoginLockKey(identifier: string, clientIp?: string): string {
+    return `${(clientIp || 'unknown').trim()}:${identifier.toLowerCase()}`;
+  }
+
+  private assertNotLocked(lockKey: string) {
+    const entry = this.failedLogins.get(lockKey);
+    if (entry && entry.lockedUntil > Date.now()) {
+      throw new HttpException(
+        'Too many failed login attempts. Please try again in 15 minutes.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (entry && entry.lockedUntil > 0 && entry.lockedUntil <= Date.now()) {
+      this.failedLogins.delete(lockKey);
+    }
+  }
+
+  private recordFailedLogin(lockKey: string) {
+    const prev = this.failedLogins.get(lockKey);
+    const nextCount = (prev?.count || 0) + 1;
+    const lockedUntil =
+      nextCount >= MAX_FAILED_LOGIN_ATTEMPTS ? Date.now() + LOGIN_LOCKOUT_MS : 0;
+    this.failedLogins.set(lockKey, { count: nextCount, lockedUntil });
+  }
+
+  async login(dto: LoginDto, clientIp?: string) {
     const identifier = dto.identifier.trim();
+    const lockKey = this.getLoginLockKey(identifier, clientIp);
+    this.assertNotLocked(lockKey);
 
     // 1. Find user by email or employee code (supporting code & email flexibly)
     let user = await this.prisma.user.findFirst({
@@ -65,19 +99,29 @@ export class AuthService {
       },
     });
 
+    // Always compare password against dummy hash on missing user to mitigate timing-based user enumeration
+    const invalidLoginMsg = 'Invalid credentials. Please check your email/code and password.';
     if (!user) {
-      throw new UnauthorizedException('Invalid credentials. User not found.');
+      await bcrypt.compare(
+        dto.password,
+        '$2b$10$CwTycUXWue0Thq9StjUM0uJ8uW7R5s5Q5qF6bM3d9dG1B9Z0tD7yW',
+      );
+      this.recordFailedLogin(lockKey);
+      throw new UnauthorizedException(invalidLoginMsg);
+    }
+
+    // 2. Validate password
+    const isPasswordValid = await bcrypt.compare(dto.password, user.passwordHash);
+    if (!isPasswordValid) {
+      this.recordFailedLogin(lockKey);
+      throw new UnauthorizedException(invalidLoginMsg);
     }
 
     if (user.status !== 'ACTIVE') {
       throw new UnauthorizedException('Your account has been deactivated. Please contact HR.');
     }
 
-    // 2. Validate password
-    const isPasswordValid = await bcrypt.compare(dto.password, user.passwordHash);
-    if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid credentials. Password incorrect.');
-    }
+    this.failedLogins.delete(lockKey);
 
     // 3. Extract roles and permissions
     const roles = user.roles.map((r) => r.role.name.toString());
@@ -109,6 +153,7 @@ export class AuthService {
         email: user.email,
         employeeCode: user.employeeCode,
         isSuperAdmin: user.isSuperAdmin,
+        mustChangePassword: user.passwordChangedAt === null,
         companyId: user.companyId,
         company: user.company
           ? {
@@ -159,64 +204,27 @@ export class AuthService {
   }
 
   async googleLogin(dto: GoogleLoginDto) {
-    let targetEmail: string | undefined = dto.email ? dto.email.trim().toLowerCase() : undefined;
-
-    // 1. Verify Google ID token via OAuth2Client if provided
-    if (dto.idToken) {
-      const googleClientId =
-        this.configService.get<string>('GOOGLE_CLIENT_ID') ||
-        process.env.GOOGLE_CLIENT_ID;
-
-      if (!googleClientId) {
-        // If GOOGLE_CLIENT_ID is not yet configured in environment, safely parse payload email
-        try {
-          const parts = dto.idToken.split('.');
-          if (parts.length >= 2) {
-            const rawPayload = Buffer.from(parts[1], 'base64').toString('utf8');
-            const parsed = JSON.parse(rawPayload);
-            if (parsed?.email) {
-              targetEmail = parsed.email.trim().toLowerCase();
-            }
-          }
-        } catch (_) {}
-      } else {
-        try {
-          const oauthClient = new OAuth2Client(googleClientId);
-          const ticket = await oauthClient.verifyIdToken({
-            idToken: dto.idToken,
-            audience: googleClientId || undefined,
-          });
-
-          const payload = ticket.getPayload();
-          if (payload?.email) {
-            targetEmail = payload.email.trim().toLowerCase();
-          } else {
-            throw new UnauthorizedException('Google ID token is valid but does not contain an email address');
-          }
-        } catch (err: any) {
-          if (err instanceof UnauthorizedException) throw err;
-          // Fallback check payload if verification fails due to audience mismatch
-          try {
-            const parts = dto.idToken.split('.');
-            if (parts.length >= 2) {
-              const rawPayload = Buffer.from(parts[1], 'base64').toString('utf8');
-              const parsed = JSON.parse(rawPayload);
-              if (parsed?.email) {
-                targetEmail = parsed.email.trim().toLowerCase();
-              }
-            }
-          } catch (_) {
-            throw new UnauthorizedException(
-              `Google token verification failed: ${err.message || 'Invalid token'}`,
-            );
-          }
-        }
-      }
+    const googleClientId = this.configService.getOrThrow<string>('GOOGLE_CLIENT_ID');
+    if (!dto.idToken) {
+      throw new UnauthorizedException('Google idToken is required');
     }
 
-    if (!targetEmail) {
-      throw new BadRequestException('A valid Google idToken or registered email is required');
+    const oauthClient = new OAuth2Client(googleClientId);
+    const ticket = await oauthClient
+      .verifyIdToken({
+        idToken: dto.idToken,
+        audience: googleClientId,
+      })
+      .catch(() => {
+        throw new UnauthorizedException('Invalid Google token');
+      });
+
+    const payload = ticket.getPayload();
+    if (!payload?.email || !payload.email_verified) {
+      throw new UnauthorizedException('Google account email is missing or unverified');
     }
+
+    const targetEmail = payload.email.trim().toLowerCase();
 
     // 2. Find user by verified email in MySQL via Prisma
     const user = await this.prisma.user.findFirst({
@@ -294,6 +302,7 @@ export class AuthService {
         email: user.email,
         employeeCode: user.employeeCode,
         isSuperAdmin: user.isSuperAdmin,
+        mustChangePassword: user.passwordChangedAt === null,
         companyId: user.companyId,
         company: user.company
           ? {
@@ -403,7 +412,7 @@ export class AuthService {
     };
 
     const accessToken = this.jwtService.sign(payload);
-    const refreshExpiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000); // 365 days
+    const refreshExpiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000); // 90 days
 
     await this.prisma.refreshToken.create({
       data: {
@@ -416,7 +425,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken: newRawRefreshToken,
-      expiresIn: 31536000, // 365 days
+      expiresIn: 900, // 15 minutes default access token TTL
     };
   }
 
@@ -424,7 +433,7 @@ export class AuthService {
     if (refreshToken) {
       const tokenHash = crypto.createHash('sha256').update(refreshToken).digest('hex');
       await this.prisma.refreshToken.updateMany({
-        where: { tokenHash },
+        where: { tokenHash, userId: user.id },
         data: { isRevoked: true },
       });
     } else {
@@ -502,7 +511,7 @@ export class AuthService {
 
     const rawRefreshToken = crypto.randomBytes(40).toString('hex');
     const tokenHash = crypto.createHash('sha256').update(rawRefreshToken).digest('hex');
-    const refreshExpiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000); // 365 days
+    const refreshExpiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000); // 90 days
 
     await this.prisma.refreshToken.create({
       data: {
@@ -515,7 +524,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken: rawRefreshToken,
-      expiresIn: 31536000, // 365 days
+      expiresIn: 900, // 15 minutes default access token TTL
     };
   }
 }

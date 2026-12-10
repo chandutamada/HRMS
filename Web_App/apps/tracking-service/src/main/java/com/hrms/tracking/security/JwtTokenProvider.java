@@ -19,17 +19,16 @@ public class JwtTokenProvider {
     private final long expirationMs;
 
     public JwtTokenProvider(
-            @Value("${security.jwt.secret:super_secret_hrms_jwt_access_key_2026_superbee_gtids_gtib!}") String secret,
+            @Value("${security.jwt.secret}") String secret,
             @Value("${security.jwt.expiration:3600000}") long expirationMs) {
-        // Ensure secret key is at least 256 bits (32 bytes)
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalStateException("JWT_SECRET (security.jwt.secret) must be configured");
+        }
         byte[] secretBytes = secret.getBytes(StandardCharsets.UTF_8);
         if (secretBytes.length < 32) {
-            byte[] padded = new byte[32];
-            System.arraycopy(secretBytes, 0, padded, 0, secretBytes.length);
-            this.key = Keys.hmacShaKeyFor(padded);
-        } else {
-            this.key = Keys.hmacShaKeyFor(secretBytes);
+            throw new IllegalStateException("JWT_SECRET must be at least 32 bytes");
         }
+        this.key = Keys.hmacShaKeyFor(secretBytes);
         this.expirationMs = expirationMs;
     }
 

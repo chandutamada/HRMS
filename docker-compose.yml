@@ -6,10 +6,10 @@ services:
     container_name: hrms-mysql
     restart: always
     environment:
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootpassword}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?DB_ROOT_PASSWORD must be set}
       MYSQL_DATABASE: ${DB_NAME:-hrms_db}
-      MYSQL_USER: ${DB_USER:-hrms_user}
-      MYSQL_PASSWORD: ${DB_PASSWORD:-hrms_password}
+      MYSQL_USER: ${DB_USER:?DB_USER must be set}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
     # MySQL internal only - bind to 127.0.0.1 for local admin/backups or keep on internal network
     ports:
       - "127.0.0.1:${DB_PORT:-3306}:3306"
@@ -33,10 +33,12 @@ services:
     environment:
       NODE_ENV: production
       PORT: 4000
-      DATABASE_URL: "mysql://${DB_USER:-hrms_user}:${DB_PASSWORD:-hrms_password}@mysql:3306/${DB_NAME:-hrms_db}?connection_limit=30&pool_timeout=30"
-      JWT_SECRET: ${JWT_SECRET:-super-secret-jwt-key-for-hrms-2026}
-      JWT_EXPIRES_IN: "7d"
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      DATABASE_URL: "mysql://${DB_USER:?DB_USER must be set}:${DB_PASSWORD:?DB_PASSWORD must be set}@mysql:3306/${DB_NAME:-hrms_db}?connection_limit=30&pool_timeout=30"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-15m}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?GOOGLE_CLIENT_ID must be set}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must be set}
+      TRACCAR_WEBHOOK_SECRET: ${TRACCAR_WEBHOOK_SECRET:?TRACCAR_WEBHOOK_SECRET must be set}
       STRICT_GEOFENCE: ${STRICT_GEOFENCE:-true}
     # Bound to 127.0.0.1 so only host Nginx reverse proxy can reach it
     ports:

@@ -243,17 +243,21 @@ export default function GoogleMapsTimelineView({
           });
         } catch {
           // Fallback to Spring Boot port 8080 endpoint
-          const res = await fetch(`http://localhost:8080/api/timeline?userId=${empId}&date=${date}`);
+          const token = typeof window !== 'undefined' ? localStorage.getItem('hrms_token') : null;
+          const res = await fetch(`http://localhost:8080/api/timeline?userId=${encodeURIComponent(empId)}&date=${encodeURIComponent(date)}`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          });
           data = await res.json();
         }
 
         // Secondary fallback to Traccar / Attendance history proxy if no session points exist
         if ((!data?.stops || data.stops.length === 0) && (!data?.routePolyline || data.routePolyline.length === 0)) {
           try {
-            const histRes = await fetch(`/api/tracking/history?employeeCode=${encodeURIComponent(empId)}&date=${date}`);
-            if (histRes.ok) {
-              const hist = await histRes.json();
-              if (hist.waypoints && hist.waypoints.length > 0) {
+            const hist = await api.get<any>('/tracking/history', {
+              employeeCode: empId,
+              date,
+            });
+            if (hist?.waypoints && hist.waypoints.length > 0) {
                 const waypoints = hist.waypoints.map((w: any) => [w.lat, w.lng] as [number, number]);
                 const histStops = (hist.stops || []).map((s: any) => ({
                   index: s.index,
@@ -294,7 +298,6 @@ export default function GoogleMapsTimelineView({
                   },
                 };
               }
-            }
           } catch (_) {}
         }
 

@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
 import '../services/api_service.dart';
-import '../services/biometric_service.dart';
 import '../widgets/timesync_logo.dart';
 import 'main_navigation_screen.dart';
 
@@ -16,7 +15,6 @@ class _LoginScreenState extends State<LoginScreen> {
   final _identifierController = TextEditingController();
   final _passwordController = TextEditingController();
   bool _isLoading = false;
-  bool _isBiometricLoading = false;
   bool _isPasswordVisible = false;
   String? _errorMessage;
 
@@ -25,7 +23,6 @@ class _LoginScreenState extends State<LoginScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkExistingSession();
-      _prefillStoredIdentifier();
     });
   }
 
@@ -78,19 +75,6 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  /// If user logged in before with biometrics, prefill their Employee ID / Email
-  Future<void> _prefillStoredIdentifier() async {
-    try {
-      final credentials = await BiometricService().getStoredCredentials();
-      if (credentials != null && mounted) {
-        if (_identifierController.text.isEmpty) {
-          setState(() {
-            _identifierController.text = credentials['identifier'] ?? '';
-          });
-        }
-      }
-    } catch (_) {}
-  }
 
   /// Standard Employee Login via User ID / Email + Password
   Future<void> _handleLogin() async {
@@ -132,13 +116,6 @@ class _LoginScreenState extends State<LoginScreen> {
         if (!mounted) return;
       }
 
-      // Securely store credentials for subsequent one-touch Biometric Login
-      final empName = user != null ? '${user['firstName'] ?? ''} ${user['lastName'] ?? ''}'.trim() : null;
-      await BiometricService().saveBiometricCredentials(
-        identifier: identifier,
-        password: password,
-        employeeName: empName,
-      );
 
       if (mounted) {
         Navigator.of(context).pushReplacement(
@@ -171,82 +148,6 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  /// Biometric Fingerprint / Face Quick Login
-  Future<void> _handleBiometricLogin() async {
-    setState(() {
-      _errorMessage = null;
-    });
-
-    final credentials = await BiometricService().getStoredCredentials();
-
-    // If no credentials saved yet but user typed in the inputs, offer to authenticate and save
-    if (credentials == null) {
-      final typedId = _identifierController.text.trim();
-      final typedPass = _passwordController.text.trim();
-
-      if (typedId.isNotEmpty && typedPass.isNotEmpty) {
-        // Authenticate with biometrics first, then login & save
-        final bool didAuth = await BiometricService().promptBiometricAuthentication(
-          reason: 'Scan your fingerprint to link biometric login for $typedId',
-        );
-        if (didAuth) {
-          _handleLogin();
-        }
-        return;
-      }
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: const Color(0xFF1E293B),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: const BorderSide(color: Color(0xFF38BDF8), width: 1),
-          ),
-          content: const Row(
-            children: [
-              Icon(Icons.info_outline, color: Color(0xFF38BDF8), size: 20),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Please log in with your Employee ID and Password once to activate Biometric Login.',
-                  style: TextStyle(color: Colors.white, fontSize: 12),
-                ),
-              ),
-            ],
-          ),
-          duration: const Duration(seconds: 4),
-        ),
-      );
-      return;
-    }
-
-    setState(() {
-      _isBiometricLoading = true;
-    });
-
-    try {
-      final user = await BiometricService().performQuickBiometricLogin();
-      if (mounted) {
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(
-            builder: (_) => MainNavigationScreen(userData: user),
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _errorMessage = e.toString().replaceFirst('Exception: ', '');
-        });
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isBiometricLoading = false);
-      }
-    }
-  }
 
   /// Show HR Assistance / Forgot Password dialog
   void _showHrAssistanceDialog({required String title, required String message}) {
@@ -726,47 +627,6 @@ class _LoginScreenState extends State<LoginScreen> {
                                 fontSize: 11,
                                 color: Color(0xFF94A3B8),
                                 fontWeight: FontWeight.w400,
-                              ),
-                            ),
-                          ),
-
-                          const SizedBox(height: 16),
-
-                          // Biometric Login Button (Fingerprint Icon + "Biometric Login")
-                          InkWell(
-                            onTap: _isBiometricLoading ? null : _handleBiometricLogin,
-                            borderRadius: BorderRadius.circular(12),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (_isBiometricLoading)
-                                    const SizedBox(
-                                      width: 20,
-                                      height: 20,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Color(0xFF38BDF8),
-                                      ),
-                                    )
-                                  else
-                                    const Icon(
-                                      Icons.fingerprint_rounded,
-                                      color: Colors.white,
-                                      size: 24,
-                                    ),
-                                  const SizedBox(width: 8),
-                                  const Text(
-                                    'Biometric Login',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 14.5,
-                                      fontWeight: FontWeight.w500,
-                                      letterSpacing: 0.2,
-                                    ),
-                                  ),
-                                ],
                               ),
                             ),
                           ),

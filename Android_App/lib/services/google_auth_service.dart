@@ -29,18 +29,12 @@ class GoogleAuthService {
 
   /// Complete authentication flow with the HRMS backend
   Future<Map<String, dynamic>> authenticateWithBackend({
-    String? email,
-    String? idToken,
-    String? googleId,
-    String? displayName,
+    required String idToken,
   }) async {
     final response = await ApiService().dio.post(
       '/auth/google',
       data: {
-        if (idToken != null) 'idToken': idToken,
-        if (email != null && email.isNotEmpty) 'email': email.trim().toLowerCase(),
-        if (googleId != null) 'googleId': googleId,
-        if (displayName != null) 'displayName': displayName,
+        'idToken': idToken,
       },
     );
 

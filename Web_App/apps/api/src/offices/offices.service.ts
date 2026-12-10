@@ -295,13 +295,20 @@ export class OfficesService {
     });
   }
 
-  async testDistance(dto: TestGeofenceDistanceDto) {
+  async testDistance(dto: TestGeofenceDistanceDto, user?: AuthenticatedUser) {
     const office = await this.prisma.officeLocation.findUnique({
       where: { id: dto.officeId },
     });
 
     if (!office) {
       throw new NotFoundException('Office location not found');
+    }
+
+    if (user) {
+      const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+      if (!isSuperAdmin && office.companyId !== user.companyId) {
+        throw new ForbiddenException('Access denied to office location of another company');
+      }
     }
 
     const officeLat = Number(office.latitude);
@@ -334,9 +341,17 @@ export class OfficesService {
       throw new NotFoundException('Office location not found');
     }
 
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && office.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot assign employees to an office in another company');
+    }
+
     if (employeeIds && employeeIds.length > 0) {
       await this.prisma.employee.updateMany({
-        where: { id: { in: employeeIds } },
+        where: {
+          id: { in: employeeIds },
+          companyId: office.companyId,
+        },
         data: { officeLocationId: officeId },
       });
     } else if (user.employeeId) {
@@ -359,6 +374,11 @@ export class OfficesService {
     });
     if (!office) {
       throw new NotFoundException('Office location not found');
+    }
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && office.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot assign employees to an office in another company');
     }
 
     const whereClause: any = {};

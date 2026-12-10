@@ -41,15 +41,9 @@ public class SecurityConfig {
                                 "/actuator/health",
                                 "/error",
                                 "/ws-tracking/**",
-                                "/ws-tracking",
-                                "/api/employees/live",
-                                "/api/timeline",
-                                "/api/sessions/sync",
-                                "/api/tracking/employees/live",
-                                "/api/tracking/timeline"
+                                "/ws-tracking"
                         ).permitAll()
-                        .requestMatchers("/api/tracking/**").authenticated()
-                        .anyRequest().permitAll()
+                        .anyRequest().authenticated()
                 )
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
 

@@ -74,7 +74,7 @@ export class TrackingController {
     // Broadcast field-tracking event via Socket.io
     const gateway = this.trackingGateway || this.trackingService.getGateway();
     if (gateway) {
-      gateway.broadcastFieldTracking(telemetry);
+      gateway.broadcastFieldTracking(telemetry, user.companyId);
     }
 
     return {
@@ -182,8 +182,9 @@ export class TrackingController {
   getTimeline(
     @Query('employeeId') employeeId: string,
     @Query('date') date?: string,
+    @CurrentUser() user?: AuthenticatedUser,
   ) {
-    return this.trackingService.getTimelineData(employeeId, date);
+    return this.trackingService.getTimelineData(employeeId, date, user);
   }
 
   @Post('simulate-breach')

@@ -104,15 +104,12 @@ class ApiService {
   }
 
   Future<void> saveAuthTokens(String accessToken, String refreshToken) async {
-    try {
-      await secureStorage.write(key: 'jwt_token', value: accessToken);
-      await secureStorage.write(key: 'refresh_token', value: refreshToken);
-    } catch (_) {}
-
+    await secureStorage.write(key: 'jwt_token', value: accessToken);
+    await secureStorage.write(key: 'refresh_token', value: refreshToken);
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('jwt_token', accessToken);
-      await prefs.setString('refresh_token', refreshToken);
+      await prefs.remove('jwt_token');
+      await prefs.remove('refresh_token');
     } catch (_) {}
   }
 
@@ -134,13 +131,7 @@ class ApiService {
       final token = await secureStorage.read(key: 'jwt_token');
       if (token != null && token.isNotEmpty) return token;
     } catch (_) {}
-
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getString('jwt_token');
-    } catch (_) {
-      return null;
-    }
+    return null;
   }
 
   Future<String?> getRefreshToken() async {
@@ -148,13 +139,7 @@ class ApiService {
       final token = await secureStorage.read(key: 'refresh_token');
       if (token != null && token.isNotEmpty) return token;
     } catch (_) {}
-
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getString('refresh_token');
-    } catch (_) {
-      return null;
-    }
+    return null;
   }
 
   Future<void> saveCachedUser(Map<String, dynamic> user) async {
@@ -193,14 +178,14 @@ class ApiService {
 
     final auth = await account.authentication;
     final idToken = auth.idToken;
+    if (idToken == null || idToken.isEmpty) {
+      throw Exception('Google Sign-In did not return a valid ID token.');
+    }
 
     final response = await dio.post(
       '/auth/google',
       data: {
         'idToken': idToken,
-        'email': account.email,
-        'googleId': account.id,
-        'displayName': account.displayName,
       },
     );
 

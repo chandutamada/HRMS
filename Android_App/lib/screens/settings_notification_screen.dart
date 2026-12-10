@@ -99,14 +99,6 @@ class _SettingsNotificationScreenState extends State<SettingsNotificationScreen>
 
                 _buildSettingsCard('SECURITY & APP PREFERENCES', [
                   ListTile(
-                    leading: const Icon(Icons.fingerprint, color: Color(0xFF7C3AED)),
-                    title: const Text('Biometric / Screen Lock', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
-                    subtitle: const Text('Require biometric authentication on app launch', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
-                    trailing: const Icon(Icons.chevron_right, color: Color(0xFF94A3B8)),
-                    onTap: () {},
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
                     leading: const Icon(Icons.security_rounded, color: Color(0xFF7C3AED)),
                     title: const Text('Device Permissions', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
                     subtitle: const Text('Camera, Location, Push Notifications & Storage', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),

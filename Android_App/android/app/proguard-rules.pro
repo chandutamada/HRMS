@@ -17,8 +17,5 @@
 # Flutter Local Notifications
 -keep class com.dexterous.flutterlocalnotifications.** { *; }
 
-# Biometrics / Local Auth
--keep class androidx.biometric.** { *; }
-
 # Flutter Secure Storage
 -keep class com.it_nomads.fluttersecurestorage.** { *; }

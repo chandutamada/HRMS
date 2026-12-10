@@ -9,9 +9,54 @@ import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
 import { AuthenticatedUser } from '../common/decorators/current-user.decorator';
+import { CreateShiftDto, UpdateShiftDto } from './dto/shift.dto';
 import { UserRoleType } from '@prisma/client';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
+
+function detectImageExtension(buf: Buffer): 'jpg' | 'png' | 'webp' | null {
+  if (buf.length < 12) return null;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  // WebP: "RIFF" .... "WEBP"
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
+}
+
+const ROLE_RANK: Record<string, number> = {
+  EMPLOYEE: 1,
+  HR_MANAGER: 2,
+  HR_ADMIN: 3,
+  SUPER_ADMIN: 4,
+};
+
+function getHighestRoleRank(roles: string[] = [], isSuperAdmin = false): number {
+  if (isSuperAdmin) return ROLE_RANK.SUPER_ADMIN;
+  return roles.reduce((max, r) => Math.max(max, ROLE_RANK[r] ?? 0), 0);
+}
 
 @Injectable()
 export class EmployeesService {
@@ -263,7 +308,9 @@ export class EmployeesService {
       throw new ConflictException(`User with email ${dto.email} already exists`);
     }
 
-    const passwordHash = await bcrypt.hash(dto.password || 'Password@123', 10);
+    const initialPassword =
+      dto.password?.trim() || crypto.randomBytes(9).toString('base64url');
+    const passwordHash = await bcrypt.hash(initialPassword, 10);
     const employeeRole = await this.prisma.role.findUniqueOrThrow({
       where: { name: UserRoleType.EMPLOYEE },
     });
@@ -586,30 +633,31 @@ export class EmployeesService {
     }
 
     let fileBuffer: Buffer;
-    let extension = 'jpg';
 
     if (avatarData.buffer) {
       fileBuffer = avatarData.buffer;
-      if (avatarData.filename) {
-        const parts = avatarData.filename.split('.');
-        if (parts.length > 1) {
-          extension = parts.pop()!.toLowerCase();
-        }
-      }
     } else if (avatarData.base64) {
       let rawBase64 = avatarData.base64;
-      const dataUriMatch = rawBase64.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
+      const dataUriMatch = rawBase64.match(/^data:[^;]+;base64,(.+)$/);
       if (dataUriMatch) {
-        extension = dataUriMatch[1].toLowerCase() === 'jpeg' ? 'jpg' : dataUriMatch[1].toLowerCase();
-        rawBase64 = dataUriMatch[2];
+        rawBase64 = dataUriMatch[1];
       }
       fileBuffer = Buffer.from(rawBase64, 'base64');
     } else {
       throw new BadRequestException('No image file or base64 data provided');
     }
 
-    if (!['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(extension)) {
-      extension = 'jpg';
+    if (!fileBuffer || fileBuffer.length === 0) {
+      throw new BadRequestException('Empty image payload');
+    }
+
+    if (fileBuffer.length > MAX_AVATAR_BYTES) {
+      throw new BadRequestException('Avatar image exceeds maximum allowed size of 2 MB');
+    }
+
+    const extension = detectImageExtension(fileBuffer);
+    if (!extension) {
+      throw new BadRequestException('Invalid image format. Only JPG, PNG, and WebP images are allowed.');
     }
 
     const uploadDirPath = path.join(process.cwd(), 'uploads', 'avatars');
@@ -737,8 +785,25 @@ export class EmployeesService {
   }
 
   async deactivate(id: string, user: AuthenticatedUser) {
-    const emp = await this.prisma.employee.findUnique({ where: { id } });
+    const emp = await this.prisma.employee.findUnique({
+      where: { id },
+      include: {
+        user: { include: { roles: { include: { role: true } } } },
+      },
+    });
     if (!emp) throw new NotFoundException('Employee not found');
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && emp.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot modify an employee from another company');
+    }
+
+    if (!isSuperAdmin && emp.user) {
+      const targetRoles = emp.user.roles.map((r) => r.role.name.toString());
+      if (getHighestRoleRank(targetRoles, emp.user.isSuperAdmin) >= getHighestRoleRank(user.roles, isSuperAdmin)) {
+        throw new ForbiddenException('You cannot deactivate an account with equal or higher privileges');
+      }
+    }
 
     const nextStatus = emp.employmentStatus === 'TERMINATED' ? 'FULL_TIME' : 'TERMINATED';
     return this.prisma.employee.update({
@@ -748,8 +813,25 @@ export class EmployeesService {
   }
 
   async deletePermanently(id: string, user: AuthenticatedUser) {
-    const emp = await this.prisma.employee.findUnique({ where: { id } });
+    const emp = await this.prisma.employee.findUnique({
+      where: { id },
+      include: {
+        user: { include: { roles: { include: { role: true } } } },
+      },
+    });
     if (!emp) throw new NotFoundException('Employee not found');
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && emp.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot delete an employee from another company');
+    }
+
+    if (!isSuperAdmin && emp.user) {
+      const targetRoles = emp.user.roles.map((r) => r.role.name.toString());
+      if (getHighestRoleRank(targetRoles, emp.user.isSuperAdmin) >= getHighestRoleRank(user.roles, isSuperAdmin)) {
+        throw new ForbiddenException('You cannot delete an account with equal or higher privileges');
+      }
+    }
 
     // Cascade deletes in transaction
     await this.prisma.$transaction(async (tx) => {
@@ -773,25 +855,89 @@ export class EmployeesService {
   }
 
   async resetPassword(id: string, user: AuthenticatedUser, newPassword?: string) {
-    const emp = await this.prisma.employee.findUnique({ where: { id } });
-    if (!emp || !emp.userId) throw new NotFoundException('Employee or user record not found');
+    const emp = await this.prisma.employee.findUnique({
+      where: { id },
+      include: {
+        user: {
+          include: {
+            roles: { include: { role: true } },
+          },
+        },
+      },
+    });
+    if (!emp || !emp.userId || !emp.user) {
+      throw new NotFoundException('Employee or user record not found');
+    }
 
-    const passwordToSet = (newPassword && newPassword.trim()) ? newPassword.trim() : emp.employeeCode;
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && emp.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot reset password for an employee from another company');
+    }
+
+    const targetRoles = emp.user.roles.map((r) => r.role.name.toString());
+    const callerRank = getHighestRoleRank(user.roles, isSuperAdmin);
+    const targetRank = getHighestRoleRank(targetRoles, emp.user.isSuperAdmin);
+    if (!isSuperAdmin && targetRank >= callerRank) {
+      throw new ForbiddenException('You cannot reset the password of a user with equal or higher role');
+    }
+
+    const trimmedInput = newPassword?.trim();
+    if (trimmedInput) {
+      if (trimmedInput.length < 6) {
+        throw new BadRequestException('Temporary password must be at least 6 characters');
+      }
+      if (trimmedInput.toLowerCase() === emp.employeeCode.toLowerCase()) {
+        throw new BadRequestException('Password cannot be the same as the employee code');
+      }
+    }
+
+    const passwordToSet = trimmedInput || crypto.randomBytes(9).toString('base64url');
     const newPasswordHash = await bcrypt.hash(passwordToSet, 10);
-    await this.prisma.user.update({
-      where: { id: emp.userId },
-      data: { passwordHash: newPasswordHash },
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: emp.userId! },
+        data: {
+          passwordHash: newPasswordHash,
+          passwordChangedAt: null, // Signals mustChangePassword until user updates it
+        },
+      });
+      await tx.refreshToken.updateMany({
+        where: { userId: emp.userId! },
+        data: { isRevoked: true },
+      });
     });
 
     return {
-      message: `Password updated to "${passwordToSet}".`,
-      password: passwordToSet,
+      message: 'Password reset successfully. User should change it upon next login.',
+      mustChangePassword: true,
     };
   }
 
   async bulkShift(employeeIds: string[], shiftId: string | null, user: AuthenticatedUser) {
+    if (!Array.isArray(employeeIds) || employeeIds.length === 0) {
+      throw new BadRequestException('Select at least one employee');
+    }
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const scopedCompanyId = isSuperAdmin ? user.activeCompanyId || undefined : user.companyId;
+    if (!isSuperAdmin && !scopedCompanyId) {
+      throw new ForbiddenException('User is not assigned to an authorized company');
+    }
+
+    if (shiftId) {
+      const shift = await this.prisma.shift.findUnique({ where: { id: shiftId } });
+      if (!shift) throw new NotFoundException('Shift not found');
+      if (!isSuperAdmin && shift.companyId !== scopedCompanyId) {
+        throw new ForbiddenException('Cannot assign shift from another company');
+      }
+    }
+
     const res = await this.prisma.employee.updateMany({
-      where: { id: { in: employeeIds } },
+      where: {
+        id: { in: employeeIds },
+        ...(scopedCompanyId ? { companyId: scopedCompanyId } : {}),
+      },
       data: { shiftId },
     });
 
@@ -809,11 +955,20 @@ export class EmployeesService {
       throw new BadRequestException('Select at least one employee');
     }
 
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const scopedCompanyId = isSuperAdmin ? user.activeCompanyId || undefined : user.companyId;
+    if (!isSuperAdmin && !scopedCompanyId) {
+      throw new ForbiddenException('User is not assigned to an authorized company');
+    }
+
     let finalManagerId: string | null = reportingManagerId?.trim() || null;
     if (finalManagerId) {
       const manager = await this.prisma.employee.findUnique({ where: { id: finalManagerId } });
       if (!manager) {
         throw new NotFoundException('Selected reporting manager not found');
+      }
+      if (!isSuperAdmin && manager.companyId !== scopedCompanyId) {
+        throw new ForbiddenException('Cannot assign reporting manager from another company');
       }
       finalManagerId = manager.id;
     }
@@ -828,7 +983,10 @@ export class EmployeesService {
     }
 
     const res = await this.prisma.employee.updateMany({
-      where: { id: { in: targetIds } },
+      where: {
+        id: { in: targetIds },
+        ...(scopedCompanyId ? { companyId: scopedCompanyId } : {}),
+      },
       data: { reportingManagerId: finalManagerId },
     });
 
@@ -848,11 +1006,23 @@ export class EmployeesService {
       throw new BadRequestException('Select at least one employee');
     }
 
-    const targetCompanyId =
-      companyId || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const targetCompanyId = isSuperAdmin
+      ? companyId || user.activeCompanyId || undefined
+      : user.companyId;
+
+    if (!isSuperAdmin && !targetCompanyId) {
+      throw new ForbiddenException('User is not assigned to an authorized company');
+    }
 
     let resolvedDeptId: string | null = departmentId?.trim() || null;
-    if (!resolvedDeptId && departmentTitle?.trim()) {
+    if (resolvedDeptId) {
+      const dept = await this.prisma.department.findUnique({ where: { id: resolvedDeptId } });
+      if (!dept) throw new NotFoundException('Department not found');
+      if (!isSuperAdmin && dept.companyId !== targetCompanyId) {
+        throw new ForbiddenException('Cannot assign department from another company');
+      }
+    } else if (departmentTitle?.trim()) {
       let effectiveCompanyId = targetCompanyId;
       if (!effectiveCompanyId) {
         const firstEmp = await this.prisma.employee.findFirst({
@@ -869,7 +1039,10 @@ export class EmployeesService {
     }
 
     const res = await this.prisma.employee.updateMany({
-      where: { id: { in: employeeIds } },
+      where: {
+        id: { in: employeeIds },
+        ...(targetCompanyId ? { companyId: targetCompanyId } : {}),
+      },
       data: { departmentId: resolvedDeptId },
     });
 
@@ -903,8 +1076,11 @@ export class EmployeesService {
     });
   }
 
-  async createShift(dto: any, user: AuthenticatedUser) {
-    const companyId = user.companyId || (await this.prisma.company.findFirst())?.id;
+  async createShift(dto: CreateShiftDto, user: AuthenticatedUser) {
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const companyId = isSuperAdmin
+      ? user.activeCompanyId || user.companyId || (await this.prisma.company.findFirst())?.id
+      : user.companyId;
     if (!companyId) throw new BadRequestException('Company required');
 
     return this.prisma.shift.create({
@@ -921,7 +1097,17 @@ export class EmployeesService {
     });
   }
 
-  async updateShift(id: string, dto: any, user: AuthenticatedUser) {
+  async updateShift(id: string, dto: UpdateShiftDto, user: AuthenticatedUser) {
+    const existing = await this.prisma.shift.findUnique({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException('Shift not found');
+    }
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && existing.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot modify a shift from another company');
+    }
+
     return this.prisma.shift.update({
       where: { id },
       data: {

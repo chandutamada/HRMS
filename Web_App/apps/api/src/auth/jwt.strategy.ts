@@ -24,9 +24,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey:
-        configService.get<string>('JWT_SECRET') ||
-        'super_secret_hrms_jwt_access_key_2026_superbee_gtids_gtib!',
+      secretOrKey: configService.getOrThrow<string>('JWT_SECRET'),
     });
   }
 

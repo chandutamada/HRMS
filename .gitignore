@@ -57,6 +57,10 @@ prisma/*.db
 prisma/*.db-journal
 *.sqlite
 *.sqlite3
+*.sql
+*.sql.gz
+*db_backup*.zip
+database_dump.sql
 
 # Uploads and temporary files
 uploads/

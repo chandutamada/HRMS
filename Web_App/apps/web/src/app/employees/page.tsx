@@ -1623,14 +1623,6 @@ export default function EmployeesPage() {
                     >
                       ⚡ Auto-Generate
                     </button>
-                    <span className="text-slate-300">|</span>
-                    <button
-                      type="button"
-                      onClick={() => setNewPassword(resetEmp.employeeCode)}
-                      className="text-slate-600 hover:text-slate-800 font-medium underline"
-                    >
-                      Use Emp Code
-                    </button>
                   </div>
                 </div>
                 <div className="relative">

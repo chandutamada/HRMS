@@ -19,15 +19,13 @@ export const CurrentUser = createParamDecorator(
     const request = ctx.switchToHttp().getRequest();
     const user = request.user as AuthenticatedUser;
     if (user) {
-      const headerCompanyId = request.headers['x-company-id'];
+      const headerCompanyId = request.headers?.['x-company-id'];
       const queryCompanyId = request.query?.companyId;
-      const isPrivileged =
+      const isSuperAdmin =
         user.isSuperAdmin ||
-        user.roles?.includes('SUPER_ADMIN') ||
-        user.roles?.includes('HR_ADMIN') ||
-        user.roles?.includes('HR_MANAGER');
+        user.roles?.includes('SUPER_ADMIN');
 
-      if (isPrivileged) {
+      if (isSuperAdmin) {
         if (headerCompanyId === 'ALL' || queryCompanyId === 'ALL') {
           user.activeCompanyId = null;
         } else if (headerCompanyId && headerCompanyId !== 'null' && headerCompanyId !== 'undefined') {
@@ -38,7 +36,7 @@ export const CurrentUser = createParamDecorator(
           user.activeCompanyId = user.companyId || null;
         }
       } else {
-        user.activeCompanyId = user.companyId || null;
+        user.activeCompanyId = request.activeCompanyId ?? (user.companyId || null);
       }
     }
     return data ? user?.[data] : user;
