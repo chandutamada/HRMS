@@ -112,13 +112,11 @@ export class AuthService {
 
     // 2. Validate password
     const isPasswordValid = await bcrypt.compare(dto.password, user.passwordHash);
-    if (!isPasswordValid) {
-      this.recordFailedLogin(lockKey);
+    if (!isPasswordValid || user.status !== 'ACTIVE') {
+      if (!isPasswordValid) {
+        this.recordFailedLogin(lockKey);
+      }
       throw new UnauthorizedException(invalidLoginMsg);
-    }
-
-    if (user.status !== 'ACTIVE') {
-      throw new UnauthorizedException('Your account has been deactivated. Please contact HR.');
     }
 
     this.failedLogins.delete(lockKey);
@@ -262,14 +260,10 @@ export class AuthService {
       },
     });
 
-    if (!user) {
+    if (!user || user.status !== 'ACTIVE') {
       throw new UnauthorizedException(
-        `No employee account found for Gmail address "${targetEmail}". Please contact HR (hr@gramtarang.org) to register your account.`,
+        'Unable to authenticate this Google account. Please contact HR.',
       );
-    }
-
-    if (user.status !== 'ACTIVE') {
-      throw new UnauthorizedException('Your account has been deactivated. Please contact HR.');
     }
 
     // 2. Extract roles and permissions
@@ -353,6 +347,9 @@ export class AuthService {
   }
 
   async refreshToken(dto: RefreshTokenDto) {
+    if (!dto.refreshToken) {
+      throw new UnauthorizedException('Refresh token required');
+    }
     const tokenHash = crypto.createHash('sha256').update(dto.refreshToken).digest('hex');
 
     const storedToken = await this.prisma.refreshToken.findUnique({

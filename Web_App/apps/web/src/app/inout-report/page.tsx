@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
+import { downloadWorkbookFromSheets } from '@/lib/excel';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import {
@@ -59,7 +59,7 @@ export default function InOutReportPage() {
   const gps = reportData.filter((r) => r.source === 'gps').length;
 
   // Download Sample In/Out Punch Import Template
-  const downloadSampleTemplate = () => {
+  const downloadSampleTemplate = async () => {
     const sampleRows = [
       {
         'Employee Code': 'EMP001',
@@ -104,35 +104,38 @@ export default function InOutReportPage() {
       { 'Column Header': 'Remarks', 'Required': 'NO', 'Format': 'String', 'Description': 'Optional shift notes' },
     ];
 
-    const wb = XLSX.utils.book_new();
-    const wsSample = XLSX.utils.json_to_sheet(sampleRows);
-    const wsGuide = XLSX.utils.json_to_sheet(instructionRows);
+    const sampleHeaders = Object.keys(sampleRows[0]);
+    const guideHeaders = Object.keys(instructionRows[0]);
 
-    wsSample['!cols'] = [
-      { wch: 15 },
-      { wch: 22 },
-      { wch: 14 },
-      { wch: 16 },
-      { wch: 16 },
-      { wch: 16 },
-      { wch: 28 },
-      { wch: 32 },
-    ];
-
-    wsGuide['!cols'] = [
-      { wch: 18 },
-      { wch: 12 },
-      { wch: 22 },
-      { wch: 55 },
-    ];
-
-    XLSX.utils.book_append_sheet(wb, wsSample, 'Punch_Data_Template');
-    XLSX.utils.book_append_sheet(wb, wsGuide, 'Column_Guidelines');
-    XLSX.writeFile(wb, 'sample_inout_punch_template.xlsx');
+    await downloadWorkbookFromSheets(
+      [
+        {
+          name: 'Punch_Data_Template',
+          rows: [
+            sampleHeaders,
+            ...sampleRows.map((row: Record<string, any>) =>
+              sampleHeaders.map((h) => row[h] ?? ''),
+            ),
+          ],
+          colWidths: [15, 22, 14, 16, 16, 16, 28, 32],
+        },
+        {
+          name: 'Column_Guidelines',
+          rows: [
+            guideHeaders,
+            ...instructionRows.map((row: Record<string, any>) =>
+              guideHeaders.map((h) => row[h] ?? ''),
+            ),
+          ],
+          colWidths: [18, 12, 22, 55],
+        },
+      ],
+      'sample_inout_punch_template.xlsx',
+    );
   };
 
   // Export as rich multi-sheet professional Excel (.xlsx)
-  const exportExcel = () => {
+  const exportExcel = async () => {
     if (!reportData.length) {
       alert('No data to export.');
       return;
@@ -213,37 +216,21 @@ export default function InOutReportPage() {
       ['Total Records', reportData.length, '100.0%', 'Shift Completed'],
     ];
 
-    const wb = XLSX.utils.book_new();
-    const ws1 = XLSX.utils.aoa_to_sheet(ws1Aoa);
-    const ws2 = XLSX.utils.aoa_to_sheet(ws2Aoa);
-
-    // Auto Column Widths
-    ws1['!cols'] = [
-      { wch: 8 },  // S.No
-      { wch: 16 }, // Code
-      { wch: 24 }, // Name
-      { wch: 20 }, // Dept
-      { wch: 14 }, // Date
-      { wch: 16 }, // Check-In
-      { wch: 16 }, // Check-Out
-      { wch: 14 }, // Total Hours
-      { wch: 22 }, // Source
-      { wch: 28 }, // Location
-      { wch: 16 }, // Late
-      { wch: 18 }, // Status
-    ];
-
-    ws2['!cols'] = [
-      { wch: 38 },
-      { wch: 16 },
-      { wch: 18 },
-      { wch: 24 },
-    ];
-
-    XLSX.utils.book_append_sheet(wb, ws1, 'In_Out_Register');
-    XLSX.utils.book_append_sheet(wb, ws2, 'Source_Breakdown');
-
-    XLSX.writeFile(wb, `attendance_inout_audit_${reportDate}.xlsx`);
+    await downloadWorkbookFromSheets(
+      [
+        {
+          name: 'In_Out_Register',
+          rows: ws1Aoa,
+          colWidths: [8, 16, 24, 20, 14, 16, 16, 14, 22, 28, 16, 18],
+        },
+        {
+          name: 'Source_Breakdown',
+          rows: ws2Aoa,
+          colWidths: [38, 16, 18, 24],
+        },
+      ],
+      `attendance_inout_audit_${reportDate}.xlsx`,
+    );
   };
 
   return (

@@ -66,6 +66,16 @@ export class RecordAttendanceEventDto {
   @IsOptional()
   @IsNumber()
   batteryPercentage?: number;
+
+  @ApiProperty({ required: false, description: 'Single-use server challenge nonce from GET /attendance/challenge' })
+  @IsOptional()
+  @IsString()
+  punchNonce?: string;
+
+  @ApiProperty({ required: false, description: 'Client epoch timestamp in milliseconds' })
+  @IsOptional()
+  @IsNumber()
+  timestamp?: number;
 }
 
 export class RequestCorrectionDto {

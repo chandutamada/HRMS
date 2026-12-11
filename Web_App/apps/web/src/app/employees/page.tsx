@@ -3,7 +3,10 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
-import * as XLSX from 'xlsx';
+import {
+  downloadWorkbookFromSheets,
+  readFirstSheetAsObjects,
+} from '@/lib/excel';
 import {
   Users,
   Search,
@@ -486,10 +489,7 @@ export default function EmployeesPage() {
     const reader = new FileReader();
     reader.onload = async (e) => {
       try {
-        const data = new Uint8Array(e.target?.result as ArrayBuffer);
-        const wb = XLSX.read(data, { type: 'array' });
-        const ws = wb.Sheets[wb.SheetNames[0]];
-        const json: any[] = XLSX.utils.sheet_to_json(ws);
+        const json = await readFirstSheetAsObjects(e.target?.result as ArrayBuffer);
 
         const formatted = json.map((r: any) => {
           const rawName = String(r.name || r['Full Name'] || r['Employee Name'] || r['Name'] || '').trim();
@@ -1417,7 +1417,7 @@ export default function EmployeesPage() {
 
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
                 const sampleRows = [
                   {
                     name: 'Radha Krishna D',
@@ -1470,33 +1470,34 @@ export default function EmployeesPage() {
                   { 'Field Name': 'joining_date', 'Required': 'OPTIONAL', 'Valid Values': 'YYYY-MM-DD', 'Notes': 'Date of joining company' },
                 ];
 
-                const wb = XLSX.utils.book_new();
-                const wsSample = XLSX.utils.json_to_sheet(sampleRows);
-                const wsGuide = XLSX.utils.json_to_sheet(guideRows);
+                const sampleHeaders = Object.keys(sampleRows[0]);
+                const guideHeaders = Object.keys(guideRows[0]);
 
-                wsSample['!cols'] = [
-                  { wch: 22 },
-                  { wch: 16 },
-                  { wch: 16 },
-                  { wch: 20 },
-                  { wch: 24 },
-                  { wch: 18 },
-                  { wch: 20 },
-                  { wch: 28 },
-                  { wch: 16 },
-                  { wch: 14 },
-                ];
-
-                wsGuide['!cols'] = [
-                  { wch: 20 },
-                  { wch: 14 },
-                  { wch: 35 },
-                  { wch: 40 },
-                ];
-
-                XLSX.utils.book_append_sheet(wb, wsSample, 'Employees');
-                XLSX.utils.book_append_sheet(wb, wsGuide, 'Field_Instructions');
-                XLSX.writeFile(wb, 'hrms_employee_bulk_upload_template.xlsx');
+                await downloadWorkbookFromSheets(
+                  [
+                    {
+                      name: 'Employees',
+                      rows: [
+                        sampleHeaders,
+                        ...sampleRows.map((row: Record<string, any>) =>
+                          sampleHeaders.map((h) => row[h] ?? ''),
+                        ),
+                      ],
+                      colWidths: [22, 16, 16, 20, 24, 18, 20, 28, 16, 14],
+                    },
+                    {
+                      name: 'Field_Instructions',
+                      rows: [
+                        guideHeaders,
+                        ...guideRows.map((row: Record<string, any>) =>
+                          guideHeaders.map((h) => row[h] ?? ''),
+                        ),
+                      ],
+                      colWidths: [20, 14, 35, 40],
+                    },
+                  ],
+                  'hrms_employee_bulk_upload_template.xlsx',
+                );
               }}
               className="w-full py-2.5 mb-3 text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100 transition flex items-center justify-center gap-2 shadow-2xs"
             >
@@ -1557,17 +1558,26 @@ export default function EmployeesPage() {
 
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
                 const sample = [
                   { 'Device User ID': 1001, 'Employee Name': 'Ravi Kumar', 'Remarks': 'Punch Fingerprint Registered' },
                   { 'Device User ID': 1002, 'Employee Name': 'Sneha Patel', 'Remarks': 'Face Recognition Enrolled' },
                   { 'Device User ID': 1003, 'Employee Name': 'Anand Varma', 'Remarks': 'RFID Card + Biometric' },
                 ];
-                const ws = XLSX.utils.json_to_sheet(sample);
-                ws['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 32 }];
-                const wb = XLSX.utils.book_new();
-                XLSX.utils.book_append_sheet(wb, ws, 'Biometric_Mappings');
-                XLSX.writeFile(wb, 'biometric_device_id_template.xlsx');
+                const headers = Object.keys(sample[0]);
+                await downloadWorkbookFromSheets(
+                  [
+                    {
+                      name: 'Biometric_Mappings',
+                      rows: [
+                        headers,
+                        ...sample.map((row: Record<string, any>) => headers.map((h) => row[h] ?? '')),
+                      ],
+                      colWidths: [18, 24, 32],
+                    },
+                  ],
+                  'biometric_device_id_template.xlsx',
+                );
               }}
               className="w-full py-2 mb-3 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-xl hover:bg-blue-100 transition flex items-center justify-center gap-1.5"
             >

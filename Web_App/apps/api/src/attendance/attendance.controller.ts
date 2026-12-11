@@ -6,8 +6,10 @@ import {
   Body,
   Param,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { AttendanceService } from './attendance.service';
 import {
@@ -28,6 +30,12 @@ import { CurrentUser, AuthenticatedUser } from '../common/decorators/current-use
 export class AttendanceController {
   constructor(private readonly attendanceService: AttendanceService) {}
 
+  @Get('challenge')
+  @ApiOperation({ summary: 'Issue a short-lived single-use punch challenge nonce' })
+  getPunchChallenge(@CurrentUser() user: AuthenticatedUser) {
+    return this.attendanceService.issuePunchChallenge(user);
+  }
+
   @Post('event')
   @ApiOperation({
     summary:
@@ -36,8 +44,9 @@ export class AttendanceController {
   recordEvent(
     @Body() dto: RecordAttendanceEventDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: Request,
   ) {
-    return this.attendanceService.recordAttendanceEvent(dto, user);
+    return this.attendanceService.recordAttendanceEvent(dto, user, req.ip);
   }
 
   @Get('today')

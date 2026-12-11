@@ -165,6 +165,12 @@ class _AttendanceTabState extends State<AttendanceTab> {
     } catch (_) {}
 
     try {
+      String? punchNonce;
+      try {
+        final challengeRes = await ApiService().dio.get('/attendance/challenge');
+        punchNonce = challengeRes.data?['nonce']?.toString();
+      } catch (_) {}
+
       final res = await ApiService().dio.post(
         '/attendance/event',
         data: {
@@ -174,6 +180,8 @@ class _AttendanceTabState extends State<AttendanceTab> {
           'accuracyMeters': pos.accuracy,
           'batteryPercentage': batteryLevel,
           'isMocked': pos.isMocked,
+          if (punchNonce != null) 'punchNonce': punchNonce,
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
           'remarks': facePhotoUrl != null ? 'Face ID Verified Check-In' : 'Attendance Tab Punch',
           'photoUrl': facePhotoUrl,
         },

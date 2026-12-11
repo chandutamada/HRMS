@@ -9,8 +9,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { AuthService } from '../auth/auth.service';
+import { AuthController } from '../auth/auth.controller';
 import { GoogleLoginDto } from '../auth/dto/auth.dto';
 import { JwtStrategy } from '../auth/jwt.strategy';
+import { AttendanceService } from '../attendance/attendance.service';
+import { AttendanceEventType } from '@prisma/client';
 import { TrackingTraccarController } from '../tracking/tracking-traccar.controller';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { TrackingService } from '../tracking/tracking.service';
@@ -400,5 +403,257 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     await expect(
       service.login({ identifier: 'real@co.com', password: 'WrongPassword1!' }, '10.0.0.2'),
     ).rejects.toThrow(HttpException);
+  });
+
+  // #A1 Attendance anti-spoofing: image validation, GPS velocity jump, single-use nonce, timestamp drift
+  it('#A1 rejects 1x1 PNG selfies, arbitrary selfie strings, GPS velocity jumps, and replayed nonces', async () => {
+    const office = { id: 'off-1', name: 'HQ', latitude: 17.7291, longitude: 83.3087, radiusMeters: 50 };
+    const prismaMock: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-1',
+          companyId: 'comp-1',
+          firstName: 'Test',
+          lastName: 'User',
+          employeeCode: 'EMP001',
+          workLocationType: 'ON_SITE',
+          employmentType: 'OFFICE',
+          officeLocation: office,
+          shift: { startTime: '09:00', endTime: '17:30', gracePeriodMinutes: 30 },
+        }),
+      },
+      officeLocation: { findMany: jest.fn().mockResolvedValue([office]) },
+      liveLocation: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({ id: 'live-1' }),
+      },
+      attendanceEvent: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'evt-1' }),
+      },
+      attendanceRecord: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({
+          id: 'att-1',
+          firstCheckIn: null,
+          lastCheckOut: null,
+          isLate: false,
+          lateMinutes: 0,
+        }),
+        update: jest.fn().mockResolvedValue({ id: 'att-1' }),
+      },
+    };
+    const user = {
+      id: 'u-1',
+      email: 'u1@co.com',
+      isSuperAdmin: false,
+      companyId: 'comp-1',
+      employeeId: 'emp-1',
+      roles: ['EMPLOYEE'],
+      permissions: [],
+    };
+    const service = new AttendanceService(prismaMock);
+
+    // 1) Reject 1x1 PNG
+    const tinyPngBuf = Buffer.alloc(64, 0);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(tinyPngBuf, 0);
+    tinyPngBuf.writeUInt32BE(1, 16);
+    tinyPngBuf.writeUInt32BE(1, 20);
+    await expect(
+      service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          photoUrl: `data:image/png;base64,${tinyPngBuf.toString('base64')}`,
+        },
+        user,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 2) Reject arbitrary plain string ('face_verified')
+    await expect(
+      service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          photoUrl: 'face_verified',
+        },
+        user,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 3) Reject impossible GPS jump (>250 km/h from liveLocation 30 seconds ago)
+    const validPng = Buffer.alloc(2500, 0);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(validPng, 0);
+    validPng.writeUInt32BE(160, 16);
+    validPng.writeUInt32BE(160, 20);
+    const validSelfie = `data:image/png;base64,${validPng.toString('base64')}`;
+
+    prismaMock.liveLocation.findUnique.mockResolvedValueOnce({
+      latitude: 28.6139,
+      longitude: 77.209,
+      updatedAt: new Date(Date.now() - 30 * 1000),
+    });
+    await expect(
+      service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          photoUrl: validSelfie,
+        },
+        user,
+      ),
+    ).rejects.toThrow(/Impossible location jump|velocity anomaly/i);
+
+    // 4) Single-use punch nonce cannot be replayed, and stale timestamps are rejected
+    const writeSpy = jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
+    try {
+      const challenge = service.issuePunchChallenge(user);
+      expect(challenge.nonce).toBeTruthy();
+
+      await service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          punchNonce: challenge.nonce,
+          timestamp: Date.now(),
+          photoUrl: validSelfie,
+        },
+        user,
+      );
+
+      await expect(
+        service.recordAttendanceEvent(
+          {
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            accuracyMeters: 10,
+            isMocked: false,
+            punchNonce: challenge.nonce,
+            timestamp: Date.now(),
+            photoUrl: validSelfie,
+          },
+          user,
+        ),
+      ).rejects.toThrow(/Invalid or already used punch nonce/i);
+
+      await expect(
+        service.recordAttendanceEvent(
+          {
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            accuracyMeters: 10,
+            isMocked: false,
+            timestamp: Date.now() - 15 * 60 * 1000,
+            photoUrl: validSelfie,
+          },
+          user,
+        ),
+      ).rejects.toThrow(/timestamp drift/i);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
+  // #A3 httpOnly auth cookies on Web login/logout & cookie JWT extraction
+  it('#A3 sets httpOnly auth cookies on login, clears on logout, and extracts JWT from cookie', async () => {
+    const authServiceMock = {
+      login: jest.fn().mockResolvedValue({
+        user: { id: 'u1', email: 'u1@co.com' },
+        tokens: { accessToken: 'access-jwt', refreshToken: 'refresh-jwt', expiresIn: '15m' },
+      }),
+      logout: jest.fn().mockResolvedValue({ message: 'Logged out successfully' }),
+    } as any;
+
+    const controller = new AuthController(authServiceMock);
+    const cookieCalls: Array<{ name: string; value: string; opts: any }> = [];
+    const clearedCookies: Array<{ name: string; opts: any }> = [];
+    const resMock: any = {
+      cookie: jest.fn((name, value, opts) => cookieCalls.push({ name, value, opts })),
+      clearCookie: jest.fn((name, opts) => clearedCookies.push({ name, opts })),
+    };
+
+    await controller.login(
+      { identifier: 'u1@co.com', password: 'Password123!' },
+      { ip: '127.0.0.1' } as any,
+      resMock,
+    );
+
+    expect(cookieCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'hrms_access_token',
+          value: 'access-jwt',
+          opts: expect.objectContaining({ httpOnly: true, sameSite: 'lax', path: '/' }),
+        }),
+        expect.objectContaining({
+          name: 'hrms_refresh_token',
+          value: 'refresh-jwt',
+          opts: expect.objectContaining({ httpOnly: true, sameSite: 'lax', path: '/' }),
+        }),
+      ]),
+    );
+
+    await controller.logout(
+      { id: 'u1' } as any,
+      { headers: { cookie: 'hrms_refresh_token=refresh-jwt' } } as any,
+      resMock,
+    );
+    expect(authServiceMock.logout).toHaveBeenCalledWith({ id: 'u1' }, 'refresh-jwt');
+    expect(clearedCookies.map((c) => c.name)).toEqual(
+      expect.arrayContaining(['hrms_access_token', 'hrms_refresh_token']),
+    );
+
+    const strategy = new JwtStrategy(
+      { getOrThrow: jest.fn(() => 'test-jwt-secret-that-is-long-enough') } as any,
+      {} as any,
+    );
+    const extractor = (strategy as any)._jwtFromRequest;
+    expect(extractor({ headers: { cookie: 'foo=bar; hrms_access_token=cookie.jwt.token' } })).toBe(
+      'cookie.jwt.token',
+    );
+  });
+
+  // #A4 Deactivated/suspended accounts return identical error message to unknown/bad password
+  it('#A4 returns identical UnauthorizedException for deactivated account and unknown user', async () => {
+    const userFindFirst = jest.fn();
+    const service = new AuthService(
+      { user: { findFirst: userFindFirst } } as any,
+      {} as any,
+      {} as any,
+    );
+
+    userFindFirst.mockResolvedValueOnce(null);
+    let unknownErr = '';
+    try {
+      await service.login({ identifier: 'nobody@co.com', password: 'AnyPassword1!' }, '10.0.0.10');
+    } catch (e: any) {
+      unknownErr = e.message;
+    }
+
+    const validHash = await require('bcrypt').hash('CorrectPass123!', 4);
+    userFindFirst.mockResolvedValueOnce({ id: 'u-inactive', passwordHash: validHash, status: 'INACTIVE' });
+    let inactiveErr = '';
+    try {
+      await service.login({ identifier: 'inactive@co.com', password: 'CorrectPass123!' }, '10.0.0.11');
+    } catch (e: any) {
+      inactiveErr = e.message;
+    }
+
+    expect(inactiveErr).toBe(unknownErr);
   });
 });

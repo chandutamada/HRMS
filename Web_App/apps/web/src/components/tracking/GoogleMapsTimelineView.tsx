@@ -243,9 +243,8 @@ export default function GoogleMapsTimelineView({
           });
         } catch {
           // Fallback to Spring Boot port 8080 endpoint
-          const token = typeof window !== 'undefined' ? localStorage.getItem('hrms_token') : null;
           const res = await fetch(`http://localhost:8080/api/timeline?userId=${encodeURIComponent(empId)}&date=${encodeURIComponent(date)}`, {
-            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+            credentials: 'include',
           });
           data = await res.json();
         }

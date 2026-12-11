@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useRef } from 'react';
-import * as XLSX from 'xlsx';
+import { downloadSheetFromObjects, readFirstSheetAsObjects } from '@/lib/excel';
 import { api } from '@/lib/api';
 import {
   Upload,
@@ -49,7 +49,7 @@ export default function UploadPayrollExcelModal({
   ];
 
   // 1. Download Pre-Populated Sample Template
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     const templateData = employees.map((emp) => ({
       'Employee Code': emp.employeeCode || '',
       'Full Name': emp.fullName || `${emp.firstName} ${emp.lastName}`,
@@ -67,12 +67,10 @@ export default function UploadPayrollExcelModal({
       'LOP Days': emp.lopDays || 0,
     }));
 
-    const ws = XLSX.utils.json_to_sheet(templateData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Payroll_Data');
-    XLSX.writeFile(
-      wb,
-      `Payroll_Template_${monthNames[month - 1]}_${year}.xlsx`
+    await downloadSheetFromObjects(
+      'Payroll_Data',
+      templateData,
+      `Payroll_Template_${monthNames[month - 1]}_${year}.xlsx`,
     );
   };
 
@@ -85,13 +83,10 @@ export default function UploadPayrollExcelModal({
     setParsingError('');
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
-        const sheetName = wb.SheetNames[0];
-        const ws = wb.Sheets[sheetName];
-        const rawJson = XLSX.utils.sheet_to_json(ws) as any[];
+        const buffer = evt.target?.result as ArrayBuffer;
+        const rawJson = await readFirstSheetAsObjects(buffer);
 
         if (!rawJson || rawJson.length === 0) {
           setParsingError('The selected spreadsheet contains no data rows.');
@@ -181,7 +176,7 @@ export default function UploadPayrollExcelModal({
         setParsedRows([]);
       }
     };
-    reader.readAsBinaryString(selectedFile);
+    reader.readAsArrayBuffer(selectedFile);
   };
 
   // 3. Submit and Apply Bulk Payroll

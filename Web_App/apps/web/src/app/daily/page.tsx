@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
-import * as XLSX from 'xlsx';
+import { downloadWorkbookFromSheets } from '@/lib/excel';
 import {
   Calendar,
   Download,
@@ -153,7 +153,7 @@ export default function DailyReportPage() {
   };
 
   // 1. Export as rich multi-sheet Excel (.xlsx) matching user's reference workbook
-  const exportExcel = (recordsToExport?: any[], customFilename?: string) => {
+  const exportExcel = async (recordsToExport?: any[], customFilename?: string) => {
     const data = recordsToExport && recordsToExport.length > 0 ? recordsToExport : reportData;
     if (!data.length) {
       alert('No daily records available to export.');
@@ -196,46 +196,18 @@ export default function DailyReportPage() {
       summaryRow,
     ];
 
-    const ws1 = XLSX.utils.aoa_to_sheet(ws1Aoa);
-    ws1['!cols'] = [
-      { wch: 14 }, // DATE
-      { wch: 16 }, // CODE
-      { wch: 26 }, // EMPLOYEE
-      { wch: 22 }, // DEPARTMENT
-      { wch: 14 }, // STATUS
-      { wch: 14 }, // FIRST IN
-      { wch: 14 }, // LAST OUT
-      { wch: 14 }, // TOTAL HOURS
-      { wch: 14 }, // LATE?
-      { wch: 12 }, // LATE BY
-      { wch: 12 }, // EARLY EXIT
-      { wch: 32 }, // NOTES
-    ];
-
-    // Sheet 2: Employee Master Details
     const ws2Aoa: any[][] = [
       ['EMPLOYEE MASTER DETAILS'],
-      [],
       ['EMPLOYEE CODE', 'EMPLOYEE NAME', 'DEPARTMENT', 'DESIGNATION', 'JOINING DATE'],
-      ...data.map((r) => [
+      ...data.map((r: any) => [
         r.employee_code || '',
         r.employee_name || '',
         r.department_name || '',
-        r.designation_name || 'Specialist',
-        r.joining_date || '',
+        r.designation || '',
+        r.date_of_joining || r.joining_date || '',
       ]),
     ];
 
-    const ws2 = XLSX.utils.aoa_to_sheet(ws2Aoa);
-    ws2['!cols'] = [
-      { wch: 16 },
-      { wch: 26 },
-      { wch: 22 },
-      { wch: 22 },
-      { wch: 16 },
-    ];
-
-    // Sheet 3: Register Guide & Instructions
     const ws3Aoa: any[][] = [
       ['HOW TO USE THIS ATTENDANCE WORKBOOK'],
       [],
@@ -261,16 +233,27 @@ export default function DailyReportPage() {
       ],
     ];
 
-    const ws3 = XLSX.utils.aoa_to_sheet(ws3Aoa);
-    ws3['!cols'] = [{ wch: 24 }, { wch: 95 }];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws1, 'Daily Register');
-    XLSX.utils.book_append_sheet(wb, ws2, 'Employee Details');
-    XLSX.utils.book_append_sheet(wb, ws3, 'Attendance Guide');
-
     const filename = customFilename || `daily_attendance_register_${reportDate}.xlsx`;
-    XLSX.writeFile(wb, filename);
+    await downloadWorkbookFromSheets(
+      [
+        {
+          name: 'Daily Register',
+          rows: ws1Aoa,
+          colWidths: [14, 16, 26, 22, 14, 14, 14, 14, 14, 12, 12, 32],
+        },
+        {
+          name: 'Employee Details',
+          rows: ws2Aoa,
+          colWidths: [16, 26, 22, 22, 16],
+        },
+        {
+          name: 'Attendance Guide',
+          rows: ws3Aoa,
+          colWidths: [24, 95],
+        },
+      ],
+      filename,
+    );
   };
 
   // 2. Export as CSV matching the exact template layout

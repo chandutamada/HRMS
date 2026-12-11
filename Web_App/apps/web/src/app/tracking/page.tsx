@@ -4,7 +4,7 @@ import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
 import dynamic from 'next/dynamic';
-import * as XLSX from 'xlsx';
+import { downloadWorkbookFromSheets } from '@/lib/excel';
 import { useTrackingSocket } from '@/hooks/useTrackingSocket';
 
 const TrackingDashboardMap = dynamic(
@@ -85,7 +85,7 @@ interface LiveTrackingResponse {
 }
 
 export default function TrackingPage() {
-  const { user, activeCompany } = useAuth();
+  const { user, token, activeCompany } = useAuth();
   const [data, setData] = useState<LiveTrackingResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -111,13 +111,9 @@ export default function TrackingPage() {
     timestamp: string;
   } | null>(null);
 
-  // Get JWT token for WebSocket auth
-  const wsToken =
-    typeof window !== 'undefined' ? localStorage.getItem('hrms_token') : null;
-
   // Real-time WebSocket — updates employee locations without polling
   const { status: wsStatus, wsOnlineCount } = useTrackingSocket({
-    token: wsToken,
+    token,
     onLocationUpdate: (payload) => {
       setData((prev) => {
         if (!prev) return prev;
@@ -272,7 +268,7 @@ export default function TrackingPage() {
   const employees = data?.employees || [];
 
   // Export Field Tracking Report to Professional Multi-Sheet Excel
-  const exportTrackingExcel = () => {
+  const exportTrackingExcel = async () => {
     if (!employees || employees.length === 0) {
       alert('No employee tracking records to export.');
       return;
@@ -352,39 +348,21 @@ export default function TrackingPage() {
       ['Inside 50m Geofence Perimeter', data?.stats?.insideGeofenceCount || 0, `${(((data?.stats?.insideGeofenceCount || 0) / Math.max(1, employees.length)) * 100).toFixed(1)}%`, 'Geofence compliant'],
     ];
 
-    const wb = XLSX.utils.book_new();
-    const ws1 = XLSX.utils.aoa_to_sheet(ws1Aoa);
-    const ws2 = XLSX.utils.aoa_to_sheet(ws2Aoa);
-
-    ws1['!cols'] = [
-      { wch: 8 },  // S.No
-      { wch: 16 }, // Code
-      { wch: 22 }, // Name
-      { wch: 20 }, // Dept
-      { wch: 22 }, // Desig
-      { wch: 18 }, // Mode
-      { wch: 24 }, // Status
-      { wch: 18 }, // Speed
-      { wch: 16 }, // Battery
-      { wch: 22 }, // Geofence
-      { wch: 20 }, // Distance
-      { wch: 14 }, // Lat
-      { wch: 14 }, // Lng
-      { wch: 28 }, // Location
-      { wch: 18 }, // Reported
-    ];
-
-    ws2['!cols'] = [
-      { wch: 34 },
-      { wch: 16 },
-      { wch: 16 },
-      { wch: 32 },
-    ];
-
-    XLSX.utils.book_append_sheet(wb, ws1, 'Field_Telemetry_Log');
-    XLSX.utils.book_append_sheet(wb, ws2, 'Fleet_KPI_Summary');
-
-    XLSX.writeFile(wb, `field_operations_live_tracking_${todayStr}.xlsx`);
+    await downloadWorkbookFromSheets(
+      [
+        {
+          name: 'Field_Telemetry_Log',
+          rows: ws1Aoa,
+          colWidths: [8, 16, 22, 20, 22, 18, 24, 18, 16, 22, 20, 14, 14, 28, 18],
+        },
+        {
+          name: 'Fleet_KPI_Summary',
+          rows: ws2Aoa,
+          colWidths: [34, 16, 16, 32],
+        },
+      ],
+      `field_operations_live_tracking_${todayStr}.xlsx`,
+    );
   };
 
   return (

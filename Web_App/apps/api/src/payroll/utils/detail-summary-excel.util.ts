@@ -1,5 +1,5 @@
 /**
- * Detail Summary Excel Generator
+ * Detail Summary Excel Generator (ExcelJS)
  *
  * Produces a 6-sheet workbook that mirrors the official HR salary register format:
  *   1. PAY_Sheet   – Full salary register with all earnings & deductions
@@ -10,7 +10,7 @@
  *   6. NET_Reco    – Month-over-month net pay comparison
  */
 
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 
 export interface DetailSummaryEmployeeRow {
   slNo: number;
@@ -82,87 +82,69 @@ function fmt(v: number | null | undefined): number | string {
   return v;
 }
 
-function buildHeaderStyle(): any {
-  return {
-    font: { bold: true, sz: 10, name: 'Arial' },
-    alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
-    fill: { fgColor: { rgb: 'C0C0C0' }, patternType: 'solid' },
-    border: {
-      top: { style: 'thin' },
-      bottom: { style: 'thin' },
-      left: { style: 'thin' },
-      right: { style: 'thin' },
-    },
-  };
-}
+const TITLE_STYLE: Partial<ExcelJS.Style> = {
+  font: { bold: true, size: 12, name: 'Arial' },
+  alignment: { horizontal: 'center', vertical: 'middle' },
+};
 
-function buildTitleStyle(): any {
-  return {
-    font: { bold: true, sz: 12, name: 'Arial' },
-    alignment: { horizontal: 'center', vertical: 'center' },
-  };
-}
+const HEADER_STYLE: Partial<ExcelJS.Style> = {
+  font: { bold: true, size: 10, name: 'Arial' },
+  alignment: { horizontal: 'center', vertical: 'middle', wrapText: true },
+  fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC0C0C0' } },
+  border: {
+    top: { style: 'thin' },
+    bottom: { style: 'thin' },
+    left: { style: 'thin' },
+    right: { style: 'thin' },
+  },
+};
 
-function buildDataStyle(): any {
-  return {
-    font: { sz: 9, name: 'Arial' },
-    alignment: { horizontal: 'center', vertical: 'center' },
-    border: {
-      top: { style: 'thin' },
-      bottom: { style: 'thin' },
-      left: { style: 'thin' },
-      right: { style: 'thin' },
-    },
-  };
-}
+const DATA_STYLE: Partial<ExcelJS.Style> = {
+  font: { size: 9, name: 'Arial' },
+  alignment: { horizontal: 'center', vertical: 'middle' },
+  border: {
+    top: { style: 'thin' },
+    bottom: { style: 'thin' },
+    left: { style: 'thin' },
+    right: { style: 'thin' },
+  },
+};
 
-function buildTotalStyle(): any {
-  return {
-    font: { bold: true, sz: 9, name: 'Arial' },
-    alignment: { horizontal: 'center', vertical: 'center' },
-    fill: { fgColor: { rgb: 'FFFF99' }, patternType: 'solid' },
-    border: {
-      top: { style: 'thin' },
-      bottom: { style: 'double' },
-      left: { style: 'thin' },
-      right: { style: 'thin' },
-    },
-  };
-}
+const TOTAL_STYLE: Partial<ExcelJS.Style> = {
+  font: { bold: true, size: 9, name: 'Arial' },
+  alignment: { horizontal: 'center', vertical: 'middle' },
+  fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF99' } },
+  border: {
+    top: { style: 'thin' },
+    bottom: { style: 'double' },
+    left: { style: 'thin' },
+    right: { style: 'thin' },
+  },
+};
 
-/**
- * Write a cell into the worksheet with a style.
- */
+/** 0-indexed row & col helper mirroring the previous worksheet layout */
 function setCell(
-  ws: XLSX.WorkSheet,
+  ws: ExcelJS.Worksheet,
   colIndex: number,
   rowIndex: number,
   value: any,
-  style?: any,
+  style?: Partial<ExcelJS.Style>,
 ) {
-  const addr = XLSX.utils.encode_cell({ c: colIndex, r: rowIndex });
-  let cellType: string = 'n';
-  if (typeof value === 'string') cellType = 's';
-  else if (typeof value === 'number') cellType = 'n';
-
-  ws[addr] = { v: value, t: cellType, s: style };
-
-  // Keep track of sheet range
-  if (!ws['!ref']) {
-    ws['!ref'] = XLSX.utils.encode_range({ s: { c: colIndex, r: rowIndex }, e: { c: colIndex, r: rowIndex } });
-  } else {
-    const range = XLSX.utils.decode_range(ws['!ref']!);
-    if (colIndex < range.s.c) range.s.c = colIndex;
-    if (rowIndex < range.s.r) range.s.r = rowIndex;
-    if (colIndex > range.e.c) range.e.c = colIndex;
-    if (rowIndex > range.e.r) range.e.r = rowIndex;
-    ws['!ref'] = XLSX.utils.encode_range(range);
+  const cell = ws.getCell(rowIndex + 1, colIndex + 1);
+  cell.value = value;
+  if (style) {
+    cell.style = { ...style };
   }
 }
 
-function mergeRange(ws: XLSX.WorkSheet, r1: number, c1: number, r2: number, c2: number) {
-  if (!ws['!merges']) ws['!merges'] = [];
-  ws['!merges'].push({ s: { r: r1, c: c1 }, e: { r: r2, c: c2 } });
+function mergeRange(ws: ExcelJS.Worksheet, r1: number, c1: number, r2: number, c2: number) {
+  ws.mergeCells(r1 + 1, c1 + 1, r2 + 1, c2 + 1);
+}
+
+function applyColWidths(ws: ExcelJS.Worksheet, widths: number[]) {
+  widths.forEach((w, idx) => {
+    ws.getColumn(idx + 1).width = w;
+  });
 }
 
 // ─────────────────────────────────────────────────────────
@@ -180,25 +162,16 @@ const PAY_COLS = [
   'Total Deductions', 'NETPAY', 'Remarks',
 ];
 
-function buildPaySheet(data: DetailSummaryData): XLSX.WorkSheet {
-  const ws: XLSX.WorkSheet = {};
-  const titleStyle = buildTitleStyle();
-  const hStyle = buildHeaderStyle();
-  const dStyle = buildDataStyle();
-  const tStyle = buildTotalStyle();
+function buildPaySheet(wb: ExcelJS.Workbook, data: DetailSummaryData) {
+  const ws = wb.addWorksheet('PAY_Sheet');
 
-  // Row 0: Company name (merged across all columns)
-  setCell(ws, 1, 0, data.companyName, titleStyle);
-  mergeRange(ws, 0, 1, 0, PAY_COLS.length);
+  setCell(ws, 1, 0, data.companyName, TITLE_STYLE);
+  mergeRange(ws, 0, 1, 0, PAY_COLS.length - 1);
 
-  // Row 1: "Salary Register for the month of : Jun-2022"
-  setCell(ws, 1, 1, `Salary Register for the month of : ${data.monthLabel}`, titleStyle);
-  mergeRange(ws, 1, 1, 1, PAY_COLS.length);
+  setCell(ws, 1, 1, `Salary Register for the month of : ${data.monthLabel}`, TITLE_STYLE);
+  mergeRange(ws, 1, 1, 1, PAY_COLS.length - 1);
 
-  // Row 2: blank spacer
-
-  // Row 3: Headers
-  PAY_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, hStyle));
+  PAY_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, HEADER_STYLE));
 
   const buildPayRow = (emp: DetailSummaryEmployeeRow, rowIdx: number) => {
     const vals: any[] = [
@@ -215,17 +188,14 @@ function buildPaySheet(data: DetailSummaryData): XLSX.WorkSheet {
       emp.totalDeductions, emp.netPay,
       emp.remarks || '',
     ];
-    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, dStyle));
+    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, DATA_STYLE));
   };
 
-  // Main block header row already written at row 3
-  // Data rows start at row 4
   let rowIdx = 4;
   data.employees.forEach((emp) => {
     buildPayRow(emp, rowIdx++);
   });
 
-  // Totals row for main block
   const mainTotals: any[] = [
     '', '', ' Total', '', '', '', '', '', '', '', '', '', '',
     '', '', '',
@@ -245,30 +215,27 @@ function buildPaySheet(data: DetailSummaryData): XLSX.WorkSheet {
     data.employees.reduce((s, e) => s + e.netPay, 0),
     '',
   ];
-  mainTotals.forEach((v, ci) => setCell(ws, ci, rowIdx++, v, tStyle));
-
-  // ── Pay Block FFS ───────────────────────────────────────
-  rowIdx++; // blank line
-
-  setCell(ws, 1, rowIdx, 'Pay Block FFS', titleStyle);
-  mergeRange(ws, rowIdx, 1, rowIdx, PAY_COLS.length);
+  mainTotals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, TOTAL_STYLE));
   rowIdx++;
 
-  rowIdx++; // blank
-  // FFS headers (same cols)
-  PAY_COLS.forEach((col, ci) => setCell(ws, ci, rowIdx, col, hStyle));
+  // Pay Block FFS
+  rowIdx++;
+  setCell(ws, 1, rowIdx, 'Pay Block FFS', TITLE_STYLE);
+  mergeRange(ws, rowIdx, 1, rowIdx, PAY_COLS.length - 1);
+  rowIdx += 2;
+
+  PAY_COLS.forEach((col, ci) => setCell(ws, ci, rowIdx, col, HEADER_STYLE));
   rowIdx++;
 
   if (data.ffEmployees.length > 0) {
     data.ffEmployees.forEach((emp) => buildPayRow(emp, rowIdx++));
   } else {
-    // Empty row placeholder
-    const emptyRow = Array(PAY_COLS.length).fill('');
-    emptyRow.forEach((v, ci) => setCell(ws, ci, rowIdx, v, dStyle));
+    Array(PAY_COLS.length)
+      .fill('')
+      .forEach((v, ci) => setCell(ws, ci, rowIdx, v, DATA_STYLE));
     rowIdx++;
   }
 
-  // FFS Totals
   const ffsTotals: any[] = [
     '', '', 'Total', '', '', '', '', '', '', '', '', '', '',
     '', '', '',
@@ -288,13 +255,12 @@ function buildPaySheet(data: DetailSummaryData): XLSX.WorkSheet {
     data.ffEmployees.reduce((s, e) => s + e.netPay, 0),
     '',
   ];
-  ffsTotals.forEach((v, ci) => setCell(ws, ci, rowIdx++, v, tStyle));
+  ffsTotals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, TOTAL_STYLE));
+  rowIdx += 2;
 
-  rowIdx++; // blank
-
-  // ── Grand Total ─────────────────────────────────────────
+  // Grand Total
   const allEmps = [...data.employees, ...data.ffEmployees];
-  setCell(ws, 1, rowIdx, 'Grand Total', { font: { bold: true, sz: 10, name: 'Arial' } } as any);
+  setCell(ws, 1, rowIdx, 'Grand Total', { font: { bold: true, size: 10, name: 'Arial' } });
   const grandTotals: any[] = [
     '', '', '', '', '', '', '', '', '', '', '', '', '',
     '', '', '',
@@ -314,46 +280,18 @@ function buildPaySheet(data: DetailSummaryData): XLSX.WorkSheet {
     allEmps.reduce((s, e) => s + e.netPay, 0),
     '',
   ];
-  grandTotals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, tStyle));
+  grandTotals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, TOTAL_STYLE));
 
-  // Column widths
-  ws['!cols'] = [
-    { wch: 5 },  // Sl No
-    { wch: 8 },  // Code
-    { wch: 22 }, // Name
-    { wch: 11 }, // DOJ
-    { wch: 11 }, // Job Type
-    { wch: 16 }, // Dept
-    { wch: 20 }, // Designation
-    { wch: 12 }, // Branch
-    { wch: 18 }, // Bank Ac No
-    { wch: 12 }, // Resigned
-    { wch: 12 }, // Relieved
-    { wch: 13 }, // IFSC
-    { wch: 15 }, // UAN
-    { wch: 13 }, // Worked Days
-    { wch: 9 },  // LOP
-    { wch: 7 },  // RLOP
-    { wch: 10 }, // BASIC
-    { wch: 10 }, // HRA
-    { wch: 11 }, // Conveyance
-    { wch: 15 }, // Special Allow
-    { wch: 14 }, // Other Allow
-    { wch: 13 }, // Consultant Fee
-    { wch: 10 }, // Incentive
-    { wch: 10 }, // Allowance
-    { wch: 13 }, // Total Earnings
-    { wch: 13 }, // PF
-    { wch: 13 }, // PT
-    { wch: 10 }, // TDS
-    { wch: 14 }, // Total Deductions
-    { wch: 10 }, // NETPAY
-    { wch: 18 }, // Remarks
-  ];
-
-  ws['!rows'] = [{ hpx: 18 }, { hpx: 18 }, { hpx: 6 }, { hpx: 40 }];
-
-  return ws;
+  applyColWidths(ws, [
+    5, 8, 22, 11, 11, 16, 20, 12,
+    18, 12, 12, 13, 15, 13, 9, 7,
+    10, 10, 11, 15, 14, 13, 10, 10,
+    13, 13, 13, 10, 14, 10, 18,
+  ]);
+  ws.getRow(1).height = 18;
+  ws.getRow(2).height = 18;
+  ws.getRow(3).height = 6;
+  ws.getRow(4).height = 40;
 }
 
 // ─────────────────────────────────────────────────────────
@@ -368,22 +306,17 @@ const CTC_COLS = [
   'Incentive', 'Allowance', 'Diff', 'Remarks',
 ];
 
-function buildCtcSheet(data: DetailSummaryData): XLSX.WorkSheet {
-  const ws: XLSX.WorkSheet = {};
-  const titleStyle = buildTitleStyle();
-  const hStyle = buildHeaderStyle();
-  const dStyle = buildDataStyle();
-  const tStyle = buildTotalStyle();
+function buildCtcSheet(wb: ExcelJS.Workbook, data: DetailSummaryData) {
+  const ws = wb.addWorksheet('CTC Reco');
 
-  setCell(ws, 1, 0, data.companyName, titleStyle);
-  mergeRange(ws, 0, 1, 0, CTC_COLS.length);
-  setCell(ws, 1, 1, 'CTC Reco', titleStyle);
-  mergeRange(ws, 1, 1, 1, CTC_COLS.length);
+  setCell(ws, 1, 0, data.companyName, TITLE_STYLE);
+  mergeRange(ws, 0, 1, 0, CTC_COLS.length - 1);
+  setCell(ws, 1, 1, 'CTC Reco', TITLE_STYLE);
+  mergeRange(ws, 1, 1, 1, CTC_COLS.length - 1);
 
-  CTC_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, hStyle));
+  CTC_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, HEADER_STYLE));
 
   const allEmps = [...data.employees, ...data.ffEmployees];
-
   let rowIdx = 4;
   allEmps.forEach((emp, i) => {
     const vals: any[] = [
@@ -396,7 +329,7 @@ function buildCtcSheet(data: DetailSummaryData): XLSX.WorkSheet {
       fmt(emp.fixedCtc),
       fmt(emp.monthlyCtc),
       fmt(emp.consultantFee),
-      '- 0', // Stipend
+      '- 0',
       fmt(emp.medicalInsurance),
       fmt(emp.epfEmployer),
       fmt(emp.fixedGross),
@@ -405,14 +338,13 @@ function buildCtcSheet(data: DetailSummaryData): XLSX.WorkSheet {
       fmt(emp.ctcDiff),
       fmt(emp.incentive),
       fmt(emp.allowance),
-      fmt(emp.ctcDiff), // diff2
+      fmt(emp.ctcDiff),
       emp.remarks || '',
     ];
-    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, dStyle));
+    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, DATA_STYLE));
     rowIdx++;
   });
 
-  // Totals
   const totals: any[] = [
     '', '', '', 'Total',
     allEmps.reduce((s, e) => s + e.costToCompany, 0),
@@ -430,17 +362,11 @@ function buildCtcSheet(data: DetailSummaryData): XLSX.WorkSheet {
     allEmps.reduce((s, e) => s + e.allowance, 0),
     '- 0', '',
   ];
-  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, tStyle));
+  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, TOTAL_STYLE));
 
-  ws['!cols'] = [
-    { wch: 5 }, { wch: 8 }, { wch: 24 }, { wch: 14 },
-    { wch: 15 }, { wch: 8 }, { wch: 12 }, { wch: 20 },
-    { wch: 14 }, { wch: 10 }, { wch: 17 }, { wch: 20 },
-    { wch: 12 }, { wch: 10 }, { wch: 14 }, { wch: 8 },
-    { wch: 10 }, { wch: 10 }, { wch: 8 }, { wch: 20 },
-  ];
-
-  return ws;
+  applyColWidths(ws, [
+    5, 8, 24, 14, 15, 8, 12, 20, 14, 10, 17, 20, 12, 10, 14, 8, 10, 10, 8, 20,
+  ]);
 }
 
 // ─────────────────────────────────────────────────────────
@@ -449,27 +375,27 @@ function buildCtcSheet(data: DetailSummaryData): XLSX.WorkSheet {
 
 const PT_COLS = ['Sl No.', 'Code', 'Name', 'Total Earnings', 'PT calculation', 'As per sheet', 'Diff', 'Remarks'];
 
-function buildPtSheet(data: DetailSummaryData): XLSX.WorkSheet {
-  const ws: XLSX.WorkSheet = {};
-  const titleStyle = buildTitleStyle();
-  const hStyle = buildHeaderStyle();
-  const dStyle = buildDataStyle();
-  const tStyle = buildTotalStyle();
+function getPtCalculation(totalEarnings: number): number {
+  if (totalEarnings <= 0) return 0;
+  if (totalEarnings <= 14999) return 0;
+  if (totalEarnings <= 19999) return 150;
+  return 200;
+}
 
-  setCell(ws, 1, 0, data.companyName, titleStyle);
-  mergeRange(ws, 0, 1, 0, PT_COLS.length);
-  setCell(ws, 1, 1, 'PT Reco', titleStyle);
-  mergeRange(ws, 1, 1, 1, PT_COLS.length);
+function buildPtSheet(wb: ExcelJS.Workbook, data: DetailSummaryData) {
+  const ws = wb.addWorksheet('PT_Reco');
 
-  PT_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, hStyle));
+  setCell(ws, 1, 0, data.companyName, TITLE_STYLE);
+  mergeRange(ws, 0, 1, 0, PT_COLS.length - 1);
+  setCell(ws, 1, 1, 'PT Reco', TITLE_STYLE);
+  mergeRange(ws, 1, 1, 1, PT_COLS.length - 1);
+
+  PT_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, HEADER_STYLE));
 
   const allEmps = [...data.employees, ...data.ffEmployees];
-
   let rowIdx = 4;
   allEmps.forEach((emp, i) => {
-    // PT calculation: standard Indian slab based on total earnings
     const ptCalc = getPtCalculation(emp.totalEarnings);
-    // For consultants, PT as per sheet is 0 (they are exempt in many states)
     const ptAsPerSheet = emp.jobType === 'Consultant' ? 0 : emp.professionalTax;
     const ptDiff = ptCalc - ptAsPerSheet;
     const ptRemarks = emp.jobType === 'Consultant' ? 'No PT for consultant' : '';
@@ -482,7 +408,7 @@ function buildPtSheet(data: DetailSummaryData): XLSX.WorkSheet {
       ptDiff || '- 0',
       ptRemarks,
     ];
-    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, dStyle));
+    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, DATA_STYLE));
     rowIdx++;
   });
 
@@ -498,22 +424,9 @@ function buildPtSheet(data: DetailSummaryData): XLSX.WorkSheet {
     totalDiff || '- 0',
     '',
   ];
-  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, tStyle));
+  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, TOTAL_STYLE));
 
-  ws['!cols'] = [
-    { wch: 6 }, { wch: 8 }, { wch: 26 },
-    { wch: 14 }, { wch: 14 }, { wch: 12 }, { wch: 8 }, { wch: 22 },
-  ];
-
-  return ws;
-}
-
-/** Standard Karnataka/AP PT slab (monthly) */
-function getPtCalculation(totalEarnings: number): number {
-  if (totalEarnings <= 0) return 0;
-  if (totalEarnings <= 14999) return 0;
-  if (totalEarnings <= 19999) return 150;
-  return 200;
+  applyColWidths(ws, [6, 8, 26, 14, 14, 12, 8, 22]);
 }
 
 // ─────────────────────────────────────────────────────────
@@ -528,56 +441,48 @@ const PF_COLS = [
   'Total PF', 'As per sheet', 'As per sheet arrears', 'Diff', 'Remarks',
 ];
 
-const PF_WAGE_CEILING = 15000; // EPFO statutory ceiling
+const PF_WAGE_CEILING = 15000;
 
-function buildPfSheet(data: DetailSummaryData): XLSX.WorkSheet {
-  const ws: XLSX.WorkSheet = {};
-  const titleStyle = buildTitleStyle();
-  const hStyle = buildHeaderStyle();
-  const dStyle = buildDataStyle();
-  const tStyle = buildTotalStyle();
+function buildPfSheet(wb: ExcelJS.Workbook, data: DetailSummaryData) {
+  const ws = wb.addWorksheet('PF_Reco');
 
-  setCell(ws, 1, 0, data.companyName, titleStyle);
-  mergeRange(ws, 0, 1, 0, PF_COLS.length);
-  setCell(ws, 1, 1, 'PF Reco', titleStyle);
-  mergeRange(ws, 1, 1, 1, PF_COLS.length);
+  setCell(ws, 1, 0, data.companyName, TITLE_STYLE);
+  mergeRange(ws, 0, 1, 0, PF_COLS.length - 1);
+  setCell(ws, 1, 1, 'PF Reco', TITLE_STYLE);
+  mergeRange(ws, 1, 1, 1, PF_COLS.length - 1);
 
-  PF_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, hStyle));
+  PF_COLS.forEach((col, ci) => setCell(ws, ci, 3, col, HEADER_STYLE));
 
   const allEmps = [...data.employees, ...data.ffEmployees];
-
   let rowIdx = 4;
   allEmps.forEach((emp, i) => {
     const pfBase = emp.basic + emp.specialAllowance + emp.otherAllowance + emp.consultantFee;
-    const pfWage = pfBase; // actual wage subjected to PF
+    const pfWage = pfBase;
     const pfCalcWage = Math.min(pfWage, PF_WAGE_CEILING);
     const pfCalc = emp.jobType === 'Consultant' ? 0 : Math.round(pfCalcWage * 0.12);
-    const totalPf = pfCalc; // no arrears in standard month
+    const totalPf = pfCalc;
     const diff = totalPf - emp.providentFund;
 
     const vals: any[] = [
       i + 1, emp.code, emp.name,
       emp.workedDays,
       pfBase || '- 0',
-      '- 0', // arrears
-      '- 0', // recovery
+      '- 0', '- 0',
       pfWage || '- 0',
       pfCalcWage || '- 0',
       pfCalc || '- 0',
-      '- 0', // PF Recovery
-      '- 0', // PF Arrears
+      '- 0', '- 0',
       totalPf || '- 0',
       emp.providentFund || '- 0',
-      '- 0', // as per sheet arrears
+      '- 0',
       diff || '- 0',
       emp.remarks || '',
     ];
-    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, dStyle));
+    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, DATA_STYLE));
     rowIdx++;
   });
 
   const totalPfBase = allEmps.reduce((s, e) => s + e.basic + e.specialAllowance + e.otherAllowance + e.consultantFee, 0);
-  const totalPfWage = totalPfBase;
   const totalPfCalcWage = allEmps.reduce((s, e) => s + Math.min(e.basic + e.specialAllowance + e.otherAllowance + e.consultantFee, PF_WAGE_CEILING), 0);
   const totalPfCalc = allEmps.reduce((s, e) => {
     if (e.jobType === 'Consultant') return s;
@@ -590,7 +495,7 @@ function buildPfSheet(data: DetailSummaryData): XLSX.WorkSheet {
     '', '', '', '',
     totalPfBase || '- 0',
     '- 0', '- 0',
-    totalPfWage || '- 0',
+    totalPfBase || '- 0',
     totalPfCalcWage || '- 0',
     totalPfCalc || '- 0',
     '- 0', '- 0',
@@ -600,122 +505,60 @@ function buildPfSheet(data: DetailSummaryData): XLSX.WorkSheet {
     (totalPfCalc - totalPfSheet) || '- 0',
     '',
   ];
-  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, tStyle));
+  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, TOTAL_STYLE));
 
-  ws['!cols'] = [
-    { wch: 6 }, { wch: 8 }, { wch: 24 }, { wch: 14 },
-    { wch: 22 }, { wch: 10 }, { wch: 10 },
-    { wch: 10 }, { wch: 18 },
-    { wch: 14 }, { wch: 22 }, { wch: 20 },
-    { wch: 10 }, { wch: 12 }, { wch: 18 }, { wch: 8 }, { wch: 14 },
-  ];
-
-  return ws;
+  applyColWidths(ws, [
+    6, 8, 24, 14, 22, 10, 10, 10, 18, 14, 22, 20, 10, 12, 18, 8, 14,
+  ]);
 }
 
 // ─────────────────────────────────────────────────────────
-// Sheet 5: GROSS_Reco
+// Sheet 5: GROSS_Reco & Sheet 6: NET_Reco
 // ─────────────────────────────────────────────────────────
 
-const GROSS_COLS = ['Sl No.', 'Code', 'Name', '', '', 'Diff', 'Remarks'];
-
-function buildGrossSheet(data: DetailSummaryData): XLSX.WorkSheet {
-  const ws: XLSX.WorkSheet = {};
-  const titleStyle = buildTitleStyle();
-  const hStyle = buildHeaderStyle();
-  const dStyle = buildDataStyle();
-  const tStyle = buildTotalStyle();
-
-  setCell(ws, 1, 0, data.companyName, titleStyle);
-  mergeRange(ws, 0, 1, 0, 7);
-  setCell(ws, 1, 1, 'Gross Reco', titleStyle);
-  mergeRange(ws, 1, 1, 1, 7);
-
-  // Headers with dynamic month labels
+function buildRecoComparisonSheet(
+  wb: ExcelJS.Workbook,
+  sheetName: string,
+  title: string,
+  data: DetailSummaryData,
+  getValues: (emp: DetailSummaryEmployeeRow) => { prev: number; curr: number; diff: number },
+) {
+  const ws = wb.addWorksheet(sheetName);
   const cols = ['Sl No.', 'Code', 'Name', data.prevMonthLabel, data.currMonthLabel, 'Diff', 'Remarks'];
-  cols.forEach((col, ci) => setCell(ws, ci, 3, col, hStyle));
+
+  setCell(ws, 1, 0, data.companyName, TITLE_STYLE);
+  mergeRange(ws, 0, 1, 0, cols.length - 1);
+  setCell(ws, 1, 1, title, TITLE_STYLE);
+  mergeRange(ws, 1, 1, 1, cols.length - 1);
+
+  cols.forEach((col, ci) => setCell(ws, ci, 3, col, HEADER_STYLE));
 
   const allEmps = [...data.employees, ...data.ffEmployees];
-
   let rowIdx = 4;
+  let sumPrev = 0;
+  let sumCurr = 0;
+  let sumDiff = 0;
+
   allEmps.forEach((emp, i) => {
+    const { prev, curr, diff } = getValues(emp);
+    sumPrev += prev;
+    sumCurr += curr;
+    sumDiff += diff;
     const vals: any[] = [
       i + 1, emp.code, emp.name,
-      emp.prevMonthGross || '- 0',
-      emp.totalEarnings,
-      emp.grossDiff || '- 0',
+      prev || '- 0',
+      curr,
+      diff || '- 0',
       emp.recoRemarks || '',
     ];
-    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, dStyle));
+    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, DATA_STYLE));
     rowIdx++;
   });
 
-  const totals: any[] = [
-    '', '', 'Total',
-    allEmps.reduce((s, e) => s + (e.prevMonthGross || 0), 0),
-    allEmps.reduce((s, e) => s + e.totalEarnings, 0),
-    allEmps.reduce((s, e) => s + (e.grossDiff || 0), 0),
-    '',
-  ];
-  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, tStyle));
+  const totals: any[] = ['', '', 'Total', sumPrev, sumCurr, sumDiff, ''];
+  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, TOTAL_STYLE));
 
-  ws['!cols'] = [
-    { wch: 6 }, { wch: 8 }, { wch: 26 },
-    { wch: 12 }, { wch: 12 }, { wch: 8 }, { wch: 22 },
-  ];
-
-  return ws;
-}
-
-// ─────────────────────────────────────────────────────────
-// Sheet 6: NET_Reco
-// ─────────────────────────────────────────────────────────
-
-function buildNetSheet(data: DetailSummaryData): XLSX.WorkSheet {
-  const ws: XLSX.WorkSheet = {};
-  const titleStyle = buildTitleStyle();
-  const hStyle = buildHeaderStyle();
-  const dStyle = buildDataStyle();
-  const tStyle = buildTotalStyle();
-
-  setCell(ws, 1, 0, data.companyName, titleStyle);
-  mergeRange(ws, 0, 1, 0, 7);
-  setCell(ws, 1, 1, 'Net Reco', titleStyle);
-  mergeRange(ws, 1, 1, 1, 7);
-
-  const cols = ['Sl No.', 'Code', 'Name', data.prevMonthLabel, data.currMonthLabel, 'Diff', 'Remarks'];
-  cols.forEach((col, ci) => setCell(ws, ci, 3, col, hStyle));
-
-  const allEmps = [...data.employees, ...data.ffEmployees];
-
-  let rowIdx = 4;
-  allEmps.forEach((emp, i) => {
-    const vals: any[] = [
-      i + 1, emp.code, emp.name,
-      emp.prevMonthNet || '- 0',
-      emp.netPay,
-      emp.netDiff || '- 0',
-      emp.recoRemarks || '',
-    ];
-    vals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, dStyle));
-    rowIdx++;
-  });
-
-  const totals: any[] = [
-    '', '', 'Total',
-    allEmps.reduce((s, e) => s + (e.prevMonthNet || 0), 0),
-    allEmps.reduce((s, e) => s + e.netPay, 0),
-    allEmps.reduce((s, e) => s + (e.netDiff || 0), 0),
-    '',
-  ];
-  totals.forEach((v, ci) => setCell(ws, ci, rowIdx, v, tStyle));
-
-  ws['!cols'] = [
-    { wch: 6 }, { wch: 8 }, { wch: 26 },
-    { wch: 12 }, { wch: 12 }, { wch: 8 }, { wch: 22 },
-  ];
-
-  return ws;
+  applyColWidths(ws, [6, 8, 26, 12, 12, 8, 22]);
 }
 
 // ─────────────────────────────────────────────────────────
@@ -725,21 +568,24 @@ function buildNetSheet(data: DetailSummaryData): XLSX.WorkSheet {
 /**
  * Generates the complete 6-sheet Detail Summary workbook as a Buffer.
  */
-export function generateDetailSummaryExcel(data: DetailSummaryData): Buffer {
-  const wb = XLSX.utils.book_new();
+export async function generateDetailSummaryExcel(data: DetailSummaryData): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
 
-  XLSX.utils.book_append_sheet(wb, buildPaySheet(data), 'PAY_Sheet');
-  XLSX.utils.book_append_sheet(wb, buildCtcSheet(data), 'CTC Reco');
-  XLSX.utils.book_append_sheet(wb, buildPtSheet(data), 'PT_Reco');
-  XLSX.utils.book_append_sheet(wb, buildPfSheet(data), 'PF_Reco');
-  XLSX.utils.book_append_sheet(wb, buildGrossSheet(data), 'GROSS_Reco');
-  XLSX.utils.book_append_sheet(wb, buildNetSheet(data), 'NET_Reco');
+  buildPaySheet(wb, data);
+  buildCtcSheet(wb, data);
+  buildPtSheet(wb, data);
+  buildPfSheet(wb, data);
+  buildRecoComparisonSheet(wb, 'GROSS_Reco', 'Gross Reco', data, (emp) => ({
+    prev: emp.prevMonthGross || 0,
+    curr: emp.totalEarnings,
+    diff: emp.grossDiff || 0,
+  }));
+  buildRecoComparisonSheet(wb, 'NET_Reco', 'Net Reco', data, (emp) => ({
+    prev: emp.prevMonthNet || 0,
+    curr: emp.netPay,
+    diff: emp.netDiff || 0,
+  }));
 
-  const xlsxBuffer = XLSX.write(wb, {
-    type: 'buffer',
-    bookType: 'xlsx',
-    cellStyles: true, // needed for styles
-  });
-
-  return xlsxBuffer;
+  const arrayBuffer = await wb.xlsx.writeBuffer();
+  return Buffer.from(arrayBuffer);
 }

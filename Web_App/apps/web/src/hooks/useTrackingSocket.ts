@@ -94,7 +94,8 @@ export function useTrackingSocket({
     setStatus('connecting');
 
     const socket = io(`${baseUrl}/tracking`, {
-      auth: { token },
+      ...(token && token !== 'cookie-session' ? { auth: { token } } : {}),
+      withCredentials: true,
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: 10,

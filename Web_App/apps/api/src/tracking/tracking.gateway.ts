@@ -14,6 +14,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { TrackingService } from './tracking.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { parseCookieValue } from '../common/utils/cookies.util';
 
 function parseCorsOrigins(): string[] {
   const raw = process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || '';
@@ -82,11 +83,12 @@ export class TrackingGateway
 
   async handleConnection(client: Socket) {
     try {
-      // Authenticate via JWT token passed as handshake auth, query param, or header
+      // Authenticate via JWT token passed as handshake auth, query param, Authorization header, or httpOnly cookie
       let token =
         (client.handshake.auth?.token as string) ||
         (client.handshake.query?.token as string) ||
         (client.handshake.headers?.authorization as string) ||
+        parseCookieValue(client.handshake.headers?.cookie as string | undefined, 'hrms_access_token') ||
         '';
 
       if (token.startsWith('Bearer ')) {

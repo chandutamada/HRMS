@@ -8,10 +8,6 @@ class ApiClient {
     };
 
     if (typeof window !== 'undefined') {
-      const token = localStorage.getItem('hrms_token');
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
       const activeCompanyId = localStorage.getItem('hrms_active_company_id');
       if (activeCompanyId) {
         headers['x-company-id'] = activeCompanyId;
@@ -23,7 +19,10 @@ class ApiClient {
 
   private async safeFetch(url: string, init: RequestInit): Promise<Response> {
     try {
-      return await fetch(url, init);
+      return await fetch(url, {
+        ...init,
+        credentials: 'include',
+      });
     } catch (err: any) {
       if (err?.message === 'Failed to fetch' || err?.name === 'TypeError') {
         throw new Error(`Unable to connect to backend API at ${API_BASE_URL}. Please ensure backend server on port 4000 is running.`);
@@ -36,8 +35,6 @@ class ApiClient {
 
   private async tryRefreshToken(): Promise<boolean> {
     if (typeof window === 'undefined') return false;
-    const refreshToken = localStorage.getItem('hrms_refresh_token');
-    if (!refreshToken) return false;
 
     if (!this.refreshPromise) {
       this.refreshPromise = (async () => {
@@ -45,17 +42,10 @@ class ApiClient {
           const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refreshToken }),
+            credentials: 'include',
+            body: JSON.stringify({}),
           });
-          if (!res.ok) return false;
-          const json = await res.json().catch(() => null);
-          const data = json?.data ?? json;
-          if (!data?.accessToken) return false;
-          localStorage.setItem('hrms_token', data.accessToken);
-          if (data.refreshToken) {
-            localStorage.setItem('hrms_refresh_token', data.refreshToken);
-          }
-          return true;
+          return res.ok;
         } catch {
           return false;
         } finally {

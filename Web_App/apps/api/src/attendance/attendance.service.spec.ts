@@ -1,7 +1,19 @@
 import { BadRequestException } from '@nestjs/common';
+import * as fs from 'fs';
 import { AttendanceEventType, AttendanceStatus, GeofenceValidationStatus } from '@prisma/client';
 import { AttendanceService } from './attendance.service';
 import { AuthenticatedUser } from '../common/decorators/current-user.decorator';
+
+function createValidSelfieDataUri(width = 120, height = 120, size = 2500): string {
+  const buf = Buffer.alloc(size, 0);
+  Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]).copy(buf, 0);
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return `data:image/png;base64,${buf.toString('base64')}`;
+}
 
 describe('AttendanceService - Flexible Field Staff Timing & Security Controls', () => {
   const baseUser: AuthenticatedUser = {
@@ -65,9 +77,11 @@ describe('AttendanceService - Flexible Field Staff Timing & Security Controls', 
         })),
       },
       attendanceEvent: {
+        findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({ id: 'evt-1' }),
       },
       liveLocation: {
+        findUnique: jest.fn().mockResolvedValue(null),
         upsert: jest.fn().mockResolvedValue({ id: 'live-1' }),
       },
       trackingSession: {
@@ -83,7 +97,12 @@ describe('AttendanceService - Flexible Field Staff Timing & Security Controls', 
     return prisma;
   }
 
+  beforeEach(() => {
+    jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
+  });
+
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
   });
 
@@ -104,7 +123,7 @@ describe('AttendanceService - Flexible Field Staff Timing & Security Controls', 
         longitude: 77.8,
         accuracyMeters: 12,
         isMocked: false,
-        photoUrl: 'face_verified_token',
+        photoUrl: createValidSelfieDataUri(),
       },
       baseUser,
     );
@@ -144,7 +163,7 @@ describe('AttendanceService - Flexible Field Staff Timing & Security Controls', 
           longitude: 77.8,
           accuracyMeters: 10,
           isMocked: false,
-          photoUrl: 'face_verified_token',
+          photoUrl: createValidSelfieDataUri(),
         },
         baseUser,
       ),
@@ -158,7 +177,7 @@ describe('AttendanceService - Flexible Field Staff Timing & Security Controls', 
         longitude: office.longitude,
         accuracyMeters: 10,
         isMocked: false,
-        photoUrl: 'face_verified_token',
+        photoUrl: createValidSelfieDataUri(),
       },
       baseUser,
     );

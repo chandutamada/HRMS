@@ -331,6 +331,12 @@ class _HomeTabState extends State<HomeTab> {
     } catch (_) {}
 
     try {
+      String? punchNonce;
+      try {
+        final challengeRes = await ApiService().dio.get('/attendance/challenge');
+        punchNonce = challengeRes.data?['nonce']?.toString();
+      } catch (_) {}
+
       final response = await ApiService().dio.post(
         '/attendance/event',
         data: {
@@ -338,7 +344,10 @@ class _HomeTabState extends State<HomeTab> {
           'latitude': locResult.position!.latitude,
           'longitude': locResult.position!.longitude,
           'accuracyMeters': locResult.position!.accuracy,
+          'isMocked': locResult.position!.isMocked,
           'batteryPercentage': batteryLevel,
+          if (punchNonce != null) 'punchNonce': punchNonce,
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
           'remarks': facePhotoUrl != null ? 'Face ID Verified Punch-In' : 'Mobile Quick Action Punch',
           'photoUrl': facePhotoUrl,
         },

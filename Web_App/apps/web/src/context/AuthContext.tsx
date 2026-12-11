@@ -97,15 +97,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
 
   useEffect(() => {
-    const savedToken = localStorage.getItem('hrms_token');
-    const savedUser = localStorage.getItem('hrms_user');
-    const savedActiveCompany = localStorage.getItem('hrms_active_company');
+    let mounted = true;
+    // Remove any legacy token keys from localStorage
+    try {
+      localStorage.removeItem('hrms_token');
+      localStorage.removeItem('hrms_refresh_token');
+    } catch (_) {}
 
-    if (savedToken && savedUser) {
+    const restoreSession = async () => {
+      const savedUser = localStorage.getItem('hrms_user');
+      const savedActiveCompany = localStorage.getItem('hrms_active_company');
+
       try {
-        const parsedUser = JSON.parse(savedUser);
-        setToken(savedToken);
-        setUser(parsedUser);
+        // Verify active httpOnly cookie session with backend
+        const profile = await api.get<any>('/auth/me');
+        if (!mounted || !profile) return;
+
+        const restoredUser: User = {
+          id: profile.id,
+          email: profile.email,
+          employeeCode: profile.employeeCode,
+          isSuperAdmin: profile.isSuperAdmin,
+          companyId: profile.companyId,
+          company: profile.company
+            ? {
+                id: profile.company.id,
+                code: profile.company.code,
+                name: profile.company.name,
+              }
+            : null,
+          roles: (profile.roles || []).map((r: any) => r?.role?.name || r).filter(Boolean),
+          permissions: [],
+          employee: profile.employee || null,
+        };
+
+        localStorage.setItem('hrms_user', JSON.stringify(restoredUser));
+        setToken('cookie-session');
+        setUser(restoredUser);
 
         if (savedActiveCompany) {
           try {
@@ -117,10 +145,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             }
             setActiveCompany(parsed);
           } catch (_) {
-            setActiveCompany(JSON.parse(savedActiveCompany));
+            setActiveCompany(restoredUser.company || null);
           }
-        } else if (parsedUser.company) {
-          const comp = { ...parsedUser.company };
+        } else if (restoredUser.company) {
+          const comp = { ...restoredUser.company };
           if (comp?.code?.toUpperCase() === 'GTIB') {
             comp.code = 'CUTMAP';
             comp.name = 'Centurion University Admission Staff';
@@ -128,28 +156,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setActiveCompany(comp);
         }
 
-        // Fetch authorized companies
-        api.get<Company[]>('/companies').then((data) => {
-          const merged = mergeWithKnownCompanies(data);
-          setCompanies(merged);
-          if (!savedActiveCompany && merged.length > 0) {
-            setActiveCompany(merged[0]);
-            localStorage.setItem('hrms_active_company', JSON.stringify(merged[0]));
-            localStorage.setItem('hrms_active_company_id', merged[0].id);
-          }
-        }).catch(() => {
-          setCompanies(KNOWN_COMPANIES);
-          if (!savedActiveCompany) {
-            setActiveCompany(KNOWN_COMPANIES[0]);
-            localStorage.setItem('hrms_active_company', JSON.stringify(KNOWN_COMPANIES[0]));
-            localStorage.setItem('hrms_active_company_id', KNOWN_COMPANIES[0].id);
-          }
-        });
-      } catch (e) {
-        localStorage.clear();
+        const availableCompanies = await api.get<Company[]>('/companies').catch(() => []);
+        if (!mounted) return;
+        const merged = mergeWithKnownCompanies(availableCompanies);
+        setCompanies(merged);
+        if (!savedActiveCompany && merged.length > 0) {
+          setActiveCompany(merged[0]);
+          localStorage.setItem('hrms_active_company', JSON.stringify(merged[0]));
+          localStorage.setItem('hrms_active_company_id', merged[0].id);
+        }
+      } catch {
+        if (!mounted) return;
+        if (savedUser) {
+          localStorage.removeItem('hrms_user');
+        }
+        setToken(null);
+        setUser(null);
+      } finally {
+        if (mounted) setIsLoading(false);
       }
-    }
-    setIsLoading(false);
+    };
+
+    restoreSession();
+    return () => {
+      mounted = false;
+    };
   }, []);
 
   const login = async (identifier: string, password: string) => {
@@ -158,11 +189,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       { identifier, password },
     );
 
-    localStorage.setItem('hrms_token', res.tokens.accessToken);
-    localStorage.setItem('hrms_refresh_token', res.tokens.refreshToken);
     localStorage.setItem('hrms_user', JSON.stringify(res.user));
 
-    setToken(res.tokens.accessToken);
+    setToken('cookie-session');
     setUser(res.user);
 
     // Fetch user companies
@@ -189,11 +218,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       { idToken },
     );
 
-    localStorage.setItem('hrms_token', res.tokens.accessToken);
-    localStorage.setItem('hrms_refresh_token', res.tokens.refreshToken);
     localStorage.setItem('hrms_user', JSON.stringify(res.user));
 
-    setToken(res.tokens.accessToken);
+    setToken('cookie-session');
     setUser(res.user);
 
     const availableCompanies = await api.get<Company[]>('/companies').catch(() => []);
@@ -214,6 +241,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = () => {
+    api.post('/auth/logout').catch(() => {});
     localStorage.removeItem('hrms_token');
     localStorage.removeItem('hrms_refresh_token');
     localStorage.removeItem('hrms_user');

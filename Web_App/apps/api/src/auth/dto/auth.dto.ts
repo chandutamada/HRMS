@@ -23,10 +23,10 @@ export class LoginDto {
 }
 
 export class RefreshTokenDto {
-  @ApiProperty({ description: 'Secure refresh token' })
-  @IsNotEmpty()
+  @ApiProperty({ required: false, description: 'Secure refresh token (optional when sent via httpOnly cookie)' })
+  @IsOptional()
   @IsString()
-  refreshToken: string;
+  refreshToken?: string;
 }
 
 export class ChangePasswordDto {

@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
-import * as XLSX from 'xlsx';
+import { downloadWorkbookFromSheets } from '@/lib/excel';
 import {
   Calendar,
   Download,
@@ -128,7 +128,7 @@ export default function MonthlySummaryPage() {
   };
 
   // 1. Export as rich multi-sheet Excel (.xlsx) matching user's reference workbook
-  const exportExcel = (recordsToExport?: any[], customFilename?: string) => {
+  const exportExcel = async (recordsToExport?: any[], customFilename?: string) => {
     const data = recordsToExport && recordsToExport.length > 0 ? recordsToExport : summaryData;
     if (!data.length) {
       alert('No monthly summary records available to export.');
@@ -172,20 +172,6 @@ export default function MonthlySummaryPage() {
       summaryRow,
     ];
 
-    const ws1 = XLSX.utils.aoa_to_sheet(ws1Aoa);
-    ws1['!cols'] = [
-      { wch: 25 }, // EMPLOYEE
-      { wch: 14 }, // CODE
-      { wch: 22 }, // DEPARTMENT
-      { wch: 15 }, // WORKING DAYS
-      { wch: 12 }, // PRESENT
-      { wch: 12 }, // ABSENT
-      { wch: 12 }, // LATE DAYS
-      { wch: 12 }, // HALF DAYS
-      { wch: 16 }, // ATTENDANCE %
-      { wch: 32 }, // REMARKS
-    ];
-
     // Sheet 2: Employee Master Details
     const ws2Aoa: any[][] = [
       ['EMPLOYEE MASTER DETAILS'],
@@ -198,15 +184,6 @@ export default function MonthlySummaryPage() {
         r.designation_name || 'Specialist',
         r.joining_date || '',
       ]),
-    ];
-
-    const ws2 = XLSX.utils.aoa_to_sheet(ws2Aoa);
-    ws2['!cols'] = [
-      { wch: 16 },
-      { wch: 26 },
-      { wch: 22 },
-      { wch: 22 },
-      { wch: 16 },
     ];
 
     // Sheet 3: Register Guide & Instructions
@@ -255,16 +232,27 @@ export default function MonthlySummaryPage() {
       ],
     ];
 
-    const ws3 = XLSX.utils.aoa_to_sheet(ws3Aoa);
-    ws3['!cols'] = [{ wch: 24 }, { wch: 95 }];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws1, 'Monthly Summary');
-    XLSX.utils.book_append_sheet(wb, ws2, 'Employee Details');
-    XLSX.utils.book_append_sheet(wb, ws3, 'Attendance Guide');
-
     const filename = customFilename || `monthly_employee_attendance_summary_${month}_${year}.xlsx`;
-    XLSX.writeFile(wb, filename);
+    await downloadWorkbookFromSheets(
+      [
+        {
+          name: 'Monthly Summary',
+          rows: ws1Aoa,
+          colWidths: [25, 14, 22, 15, 12, 12, 12, 12, 16, 32],
+        },
+        {
+          name: 'Employee Details',
+          rows: ws2Aoa,
+          colWidths: [16, 26, 22, 22, 16],
+        },
+        {
+          name: 'Attendance Guide',
+          rows: ws3Aoa,
+          colWidths: [24, 95],
+        },
+      ],
+      filename,
+    );
   };
 
   // 2. Export as CSV matching the exact template layout

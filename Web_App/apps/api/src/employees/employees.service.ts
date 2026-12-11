@@ -14,37 +14,12 @@ import { UserRoleType } from '@prisma/client';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  decodeBase64Image,
+  validateImageBuffer,
+} from '../common/utils/image-validation.util';
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
-
-function detectImageExtension(buf: Buffer): 'jpg' | 'png' | 'webp' | null {
-  if (buf.length < 12) return null;
-  // JPEG: FF D8 FF
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return 'jpg';
-  }
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47 &&
-    buf[4] === 0x0d &&
-    buf[5] === 0x0a &&
-    buf[6] === 0x1a &&
-    buf[7] === 0x0a
-  ) {
-    return 'png';
-  }
-  // WebP: "RIFF" .... "WEBP"
-  if (
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'webp';
-  }
-  return null;
-}
 
 const ROLE_RANK: Record<string, number> = {
   EMPLOYEE: 1,
@@ -637,28 +612,17 @@ export class EmployeesService {
     if (avatarData.buffer) {
       fileBuffer = avatarData.buffer;
     } else if (avatarData.base64) {
-      let rawBase64 = avatarData.base64;
-      const dataUriMatch = rawBase64.match(/^data:[^;]+;base64,(.+)$/);
-      if (dataUriMatch) {
-        rawBase64 = dataUriMatch[1];
-      }
-      fileBuffer = Buffer.from(rawBase64, 'base64');
+      fileBuffer = decodeBase64Image(avatarData.base64);
     } else {
       throw new BadRequestException('No image file or base64 data provided');
     }
 
-    if (!fileBuffer || fileBuffer.length === 0) {
-      throw new BadRequestException('Empty image payload');
-    }
-
-    if (fileBuffer.length > MAX_AVATAR_BYTES) {
-      throw new BadRequestException('Avatar image exceeds maximum allowed size of 2 MB');
-    }
-
-    const extension = detectImageExtension(fileBuffer);
-    if (!extension) {
-      throw new BadRequestException('Invalid image format. Only JPG, PNG, and WebP images are allowed.');
-    }
+    const { extension } = validateImageBuffer(fileBuffer, {
+      maxBytes: MAX_AVATAR_BYTES,
+      minWidth: 1,
+      minHeight: 1,
+      label: 'Avatar image',
+    });
 
     const uploadDirPath = path.join(process.cwd(), 'uploads', 'avatars');
     if (!fs.existsSync(uploadDirPath)) {

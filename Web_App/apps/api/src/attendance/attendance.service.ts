@@ -7,6 +7,7 @@ import {
   Inject,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { PrismaService } from '../prisma/prisma.service';
@@ -23,6 +24,10 @@ import {
   isWithinGeofenceRadius,
 } from '../common/utils/geofence.util';
 import {
+  decodeBase64Image,
+  validateImageBuffer,
+} from '../common/utils/image-validation.util';
+import {
   AttendanceStatus,
   AttendanceEventType,
   GeofenceValidationStatus,
@@ -32,11 +37,116 @@ import {
 @Injectable()
 export class AttendanceService {
   private static readonly MAX_OVERNIGHT_SHIFT_MS = 24 * 60 * 60 * 1000;
+  private static readonly PUNCH_CHALLENGE_TTL_MS = 120 * 1000;
+  private static readonly MAX_TIMESTAMP_DRIFT_MS = 5 * 60 * 1000;
+  private static readonly MAX_VELOCITY_LOOKBACK_MS = 60 * 60 * 1000;
+  private static readonly MAX_PLAUSIBLE_SPEED_KMH = 250;
+  private readonly punchChallenges = new Map<string, { userId: string; expiresAt: number }>();
 
   constructor(
     private prisma: PrismaService,
     @Optional() private trackingGateway?: TrackingGateway,
   ) {}
+
+  /**
+   * Issue a short-lived single-use challenge nonce for attendance punch replay protection
+   */
+  issuePunchChallenge(user: AuthenticatedUser) {
+    const nowMs = Date.now();
+    for (const [k, entry] of this.punchChallenges.entries()) {
+      if (entry.expiresAt <= nowMs) {
+        this.punchChallenges.delete(k);
+      }
+    }
+    const nonce = crypto.randomBytes(24).toString('base64url');
+    this.punchChallenges.set(nonce, {
+      userId: user.id,
+      expiresAt: nowMs + AttendanceService.PUNCH_CHALLENGE_TTL_MS,
+    });
+    return {
+      nonce,
+      expiresInSeconds: Math.floor(AttendanceService.PUNCH_CHALLENGE_TTL_MS / 1000),
+      serverTime: new Date(nowMs).toISOString(),
+    };
+  }
+
+  private verifyPunchNonce(userId: string, punchNonce?: string): boolean {
+    if (!punchNonce) {
+      if (process.env.REQUIRE_PUNCH_NONCE === 'true') {
+        throw new BadRequestException('Punch rejected: Missing punch challenge nonce.');
+      }
+      return false;
+    }
+
+    const entry = this.punchChallenges.get(punchNonce);
+    if (!entry) {
+      throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
+    }
+    this.punchChallenges.delete(punchNonce);
+
+    if (entry.userId !== userId) {
+      throw new BadRequestException('Punch rejected: Punch nonce does not belong to this user.');
+    }
+    if (entry.expiresAt < Date.now()) {
+      throw new BadRequestException('Punch rejected: Punch challenge expired. Please try again.');
+    }
+    return true;
+  }
+
+  private normalizeIp(ip?: string): string | null {
+    if (!ip) return null;
+    const trimmed = ip.trim();
+    if (!trimmed) return null;
+    return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+  }
+
+  private async checkImpossibleVelocity(
+    userId: string,
+    employeeId: string,
+    lat: number,
+    lon: number,
+    now: Date,
+  ): Promise<void> {
+    const candidates: Array<{ lat: number; lon: number; at: Date }> = [];
+
+    const lastLive = await this.prisma.liveLocation?.findUnique?.({
+      where: { userId },
+      select: { latitude: true, longitude: true, updatedAt: true },
+    });
+    if (lastLive?.updatedAt) {
+      candidates.push({
+        lat: Number(lastLive.latitude),
+        lon: Number(lastLive.longitude),
+        at: new Date(lastLive.updatedAt),
+      });
+    }
+
+    const lastEvent = await this.prisma.attendanceEvent?.findFirst?.({
+      where: { employeeId },
+      orderBy: { timestamp: 'desc' },
+      select: { latitude: true, longitude: true, timestamp: true },
+    });
+    if (lastEvent?.timestamp) {
+      candidates.push({
+        lat: Number(lastEvent.latitude),
+        lon: Number(lastEvent.longitude),
+        at: new Date(lastEvent.timestamp),
+      });
+    }
+
+    for (const prev of candidates) {
+      const elapsedMs = now.getTime() - prev.at.getTime();
+      if (elapsedMs > 0 && elapsedMs <= AttendanceService.MAX_VELOCITY_LOOKBACK_MS) {
+        const jumpMeters = calculateHaversineDistance(prev.lat, prev.lon, lat, lon);
+        const speedKmh = (jumpMeters / 1000) / (elapsedMs / 3600000);
+        if (jumpMeters > 500 && speedKmh > AttendanceService.MAX_PLAUSIBLE_SPEED_KMH) {
+          throw new BadRequestException(
+            `Punch rejected: Impossible location jump (${Math.round(jumpMeters)}m in ${Math.round(elapsedMs / 1000)}s) / GPS velocity anomaly detected.`,
+          );
+        }
+      }
+    }
+  }
 
   private isFieldStaff(employee?: {
     workLocationType?: string | null;
@@ -70,17 +180,31 @@ export class AttendanceService {
   /**
    * Alias for punch() required by Enterprise specification
    */
-  async punch(dto: RecordAttendanceEventDto, user: AuthenticatedUser) {
-    return this.recordAttendanceEvent(dto, user);
+  async punch(dto: RecordAttendanceEventDto, user: AuthenticatedUser, clientIp?: string) {
+    return this.recordAttendanceEvent(dto, user, clientIp);
   }
 
   /**
    * Primary Geofenced Attendance Event Submission (Mobile App)
    */
-  async recordAttendanceEvent(dto: RecordAttendanceEventDto, user: AuthenticatedUser) {
+  async recordAttendanceEvent(
+    dto: RecordAttendanceEventDto,
+    user: AuthenticatedUser,
+    clientIp?: string,
+  ) {
     if (!user.employeeId) {
       throw new BadRequestException('User does not have an associated employee profile');
     }
+
+    if (dto.timestamp !== undefined) {
+      const driftMs = Math.abs(Date.now() - Number(dto.timestamp));
+      if (!Number.isFinite(driftMs) || driftMs > AttendanceService.MAX_TIMESTAMP_DRIFT_MS) {
+        throw new BadRequestException(
+          'Punch rejected: Client timestamp drift exceeds allowed window.',
+        );
+      }
+    }
+    const nonceVerified = this.verifyPunchNonce(user.id, dto.punchNonce);
 
     const employee = await this.prisma.employee.findUnique({
       where: { id: user.employeeId },
@@ -148,10 +272,10 @@ export class AttendanceService {
       }
     }
 
-    // 2. Assess Validation Status
+    // 2. Assess Validation Status & Anti-Spoofing Guards
     let validationStatus: GeofenceValidationStatus = GeofenceValidationStatus.VALID;
-    let suspiciousDetails: string | null = null;
-    
+    const suspicionNotes: string[] = [];
+
     // Differentiate between OFFICE and FIELD employees:
     // Field / GPS employees have workLocationType === 'OFF_SITE' or employmentType === 'FIELD'.
     // They are completely exempt from geofencing and fixed shift punch timings.
@@ -160,11 +284,10 @@ export class AttendanceService {
 
     if (dto.isMocked) {
       validationStatus = GeofenceValidationStatus.MOCKED_LOCATION;
-      suspiciousDetails = 'Mock location provider detected on Android device';
       throw new BadRequestException('Punch rejected: Mock GPS location provider detected.');
     } else if (dto.accuracyMeters > 100) {
       validationStatus = GeofenceValidationStatus.INACCURATE_GPS;
-      suspiciousDetails = `High GPS inaccuracy: ${dto.accuracyMeters}m (Threshold: 100m)`;
+      suspicionNotes.push(`High GPS inaccuracy: ${dto.accuracyMeters}m (Threshold: 100m)`);
     } else if (isOfficeEmployee) {
       // Office employees: enforce customized office geofence radius validation (as configured by HR, default 50m). Reject if outside.
       const officeRadius = Number(office.radiusMeters) > 0 ? Number(office.radiusMeters) : 50;
@@ -181,6 +304,55 @@ export class AttendanceService {
     }
 
     const now = new Date();
+    const normalizedClientIp = this.normalizeIp(clientIp);
+    const allowedIpsRaw = process.env.OFFICE_ALLOWED_IPS?.trim();
+    if (isOfficeEmployee && allowedIpsRaw) {
+      const allowedIps = allowedIpsRaw
+        .split(',')
+        .map((ip) => this.normalizeIp(ip))
+        .filter((ip): ip is string => Boolean(ip));
+      if (
+        allowedIps.length > 0 &&
+        (!normalizedClientIp || !allowedIps.includes(normalizedClientIp))
+      ) {
+        throw new BadRequestException(
+          'Punch rejected: Office attendance must originate from an authorized office network.',
+        );
+      }
+    }
+
+    await this.checkImpossibleVelocity(
+      user.id,
+      employee.id,
+      dto.latitude,
+      dto.longitude,
+      now,
+    );
+
+    if (dto.eventType === AttendanceEventType.CHECK_IN && (!dto.photoUrl || dto.photoUrl.trim() === '')) {
+      throw new BadRequestException('A selfie photo is required for punch-in verification.');
+    }
+
+    let validatedPhoto: { buffer: Buffer; extension: string } | null = null;
+    if (dto.photoUrl && dto.photoUrl.trim() !== '') {
+      const decodedBuffer = decodeBase64Image(dto.photoUrl);
+      validatedPhoto = validateImageBuffer(decodedBuffer, {
+        maxBytes: 10 * 1024 * 1024,
+        minBytes: 2048,
+        minWidth: 100,
+        minHeight: 100,
+        label: 'Attendance selfie',
+      });
+    }
+
+    if (!nonceVerified) {
+      suspicionNotes.push('[MissingNonce]');
+    }
+    if (normalizedClientIp) {
+      suspicionNotes.push(`[ClientIP: ${normalizedClientIp}]`);
+    }
+    const suspiciousDetails: string | null =
+      suspicionNotes.length > 0 ? suspicionNotes.join(' ') : null;
     const istDateString = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Kolkata',
       year: 'numeric',
@@ -232,32 +404,17 @@ export class AttendanceService {
       throw new BadRequestException('Unable to initialize daily attendance record');
     }
 
-    // 4. Process face photo if provided
+    // 4. Persist validated face photo if provided
     let photoUrlToSave: string | null = null;
-    if (dto.photoUrl) {
-      if (dto.photoUrl.startsWith('data:image/') || dto.photoUrl.length > 500) {
-        try {
-          const uploadsAttendanceDir = path.join(process.cwd(), 'uploads', 'attendance');
-          if (!fs.existsSync(uploadsAttendanceDir)) {
-            fs.mkdirSync(uploadsAttendanceDir, { recursive: true });
-          }
-          let rawBase64 = dto.photoUrl;
-          let ext = 'jpg';
-          const match = rawBase64.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-          if (match) {
-            ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
-            rawBase64 = match[2];
-          }
-          const filename = `face-${employee.id}-${Date.now()}.${ext}`;
-          const filePath = path.join(uploadsAttendanceDir, filename);
-          await fs.promises.writeFile(filePath, Buffer.from(rawBase64, 'base64'));
-          photoUrlToSave = `/uploads/attendance/${filename}`;
-        } catch (err) {
-          photoUrlToSave = 'face_verified';
-        }
-      } else {
-        photoUrlToSave = dto.photoUrl;
+    if (validatedPhoto) {
+      const uploadsAttendanceDir = path.join(process.cwd(), 'uploads', 'attendance');
+      if (!fs.existsSync(uploadsAttendanceDir)) {
+        fs.mkdirSync(uploadsAttendanceDir, { recursive: true });
       }
+      const filename = `face-${employee.id}-${Date.now()}.${validatedPhoto.extension}`;
+      const filePath = path.join(uploadsAttendanceDir, filename);
+      await fs.promises.writeFile(filePath, validatedPhoto.buffer);
+      photoUrlToSave = `/uploads/attendance/${filename}`;
     }
 
     let eventRemarks = photoUrlToSave
@@ -335,9 +492,6 @@ export class AttendanceService {
 
     // 5. Handle CHECK_IN
     if (dto.eventType === AttendanceEventType.CHECK_IN) {
-      if (!dto.photoUrl || dto.photoUrl.trim() === '') {
-        throw new BadRequestException('A selfie photo is required for punch-in verification.');
-      }
       const shiftStartTimeStr = shift?.startTime || '09:00';
       const shiftEndTimeStr = shift?.endTime || '17:30';
       const istTimeFormatted = now.toLocaleTimeString('en-IN', {

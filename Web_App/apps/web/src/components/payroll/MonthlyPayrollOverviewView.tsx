@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo } from 'react';
-import * as XLSX from 'xlsx';
+import { downloadSheetFromObjects } from '@/lib/excel';
 import { api } from '@/lib/api';
 import {
   Users,
@@ -98,7 +98,7 @@ export default function MonthlyPayrollOverviewView({
   };
 
   // Download Excel Template with Current Employees
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     if (!data?.employees || data.employees.length === 0) {
       alert('No employees found to export.');
       return;
@@ -122,12 +122,10 @@ export default function MonthlyPayrollOverviewView({
       'LOP Days': emp.lopDays || 0,
     }));
 
-    const ws = XLSX.utils.json_to_sheet(templateData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Payroll_Data');
-    XLSX.writeFile(
-      wb,
-      `Payroll_Template_${monthNames[selectedMonth - 1]}_${selectedYear}.xlsx`
+    await downloadSheetFromObjects(
+      'Payroll_Data',
+      templateData,
+      `Payroll_Template_${monthNames[selectedMonth - 1]}_${selectedYear}.xlsx`,
     );
   };
 
@@ -141,37 +139,7 @@ export default function MonthlyPayrollOverviewView({
         ...(activeCompany?.id ? { companyId: activeCompany.id } : {}),
       });
 
-      // Use a direct fetch so we can handle a binary response (xlsx buffer)
-      const token =
-        typeof window !== 'undefined'
-          ? (localStorage.getItem('hrms_token') || '')
-          : '';
-
-      const activeCompanyId =
-        typeof window !== 'undefined'
-          ? (localStorage.getItem('hrms_active_company_id') || '')
-          : '';
-
-      const apiBaseUrl =
-        process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api';
-
-      const res = await fetch(
-        `${apiBaseUrl}/payroll/detail-summary/excel?${params.toString()}`,
-        {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            ...(activeCompanyId ? { 'x-company-id': activeCompanyId } : {}),
-          },
-        },
-      );
-
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(errText || `Server error ${res.status}`);
-      }
-
-      const blob = await res.blob();
+      const blob = await api.download(`/payroll/detail-summary/excel?${params.toString()}`);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;

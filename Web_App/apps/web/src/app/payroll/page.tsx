@@ -3,7 +3,7 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/lib/api';
-import * as XLSX from 'xlsx';
+import { downloadWorkbookFromSheets, readFirstSheetAsArrays } from '@/lib/excel';
 import {
   Banknote,
   DollarSign,
@@ -357,7 +357,7 @@ export default function PayrollPage() {
   };
 
   // Download Exact 2-Sheet Excel Template
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     // Sheet 1: Data Rows
     const sheet1Headers = [
       'Employee ID',
@@ -414,30 +414,20 @@ export default function PayrollPage() {
       ['7. Upload via: Payroll → Salary Setup → Upload Excel button.'],
     ];
 
-    const wb = XLSX.utils.book_new();
-    const ws1 = XLSX.utils.aoa_to_sheet(sheet1Data);
-    const ws2 = XLSX.utils.aoa_to_sheet(sheet2Data);
-
-    // Set column widths
-    ws1['!cols'] = [
-      { wch: 15 }, // Employee ID
-      { wch: 25 }, // Employee Name
-      { wch: 14 }, // Basic Salary
-      { wch: 18 }, // HRA
-      { wch: 18 }, // DA
-      { wch: 18 }, // Other Allowances
-      { wch: 14 }, // PF Employee %
-      { wch: 14 }, // ESI Employee %
-      { wch: 14 }, // PF Employer %
-      { wch: 14 }, // ESI Employer %
-      { wch: 14 }, // TDS Monthly
-      { wch: 18 }, // Advance Deduction
-      { wch: 12 }, // LOP Days
-    ];
-
-    XLSX.utils.book_append_sheet(wb, ws1, 'Salary Upload');
-    XLSX.utils.book_append_sheet(wb, ws2, 'Instructions');
-    XLSX.writeFile(wb, 'hrms_salary_template.xlsx');
+    await downloadWorkbookFromSheets(
+      [
+        {
+          name: 'Salary Upload',
+          rows: sheet1Data,
+          colWidths: [15, 25, 14, 18, 18, 18, 14, 14, 14, 14, 14, 18, 12],
+        },
+        {
+          name: 'Instructions',
+          rows: sheet2Data,
+        },
+      ],
+      'hrms_salary_template.xlsx',
+    );
   };
 
   // Upload Excel with exact format matching
@@ -446,12 +436,9 @@ export default function PayrollPage() {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
-        const data = new Uint8Array(evt.target?.result as ArrayBuffer);
-        const wb = XLSX.read(data, { type: 'array' });
-        const ws = wb.Sheets[wb.SheetNames[0]]; // Read first sheet
-        const rows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1 });
+        const rows = await readFirstSheetAsArrays(evt.target?.result as ArrayBuffer);
 
         if (!rows || rows.length < 2) {
           alert('Excel file is empty or missing data rows.');

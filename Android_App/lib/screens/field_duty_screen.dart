@@ -81,12 +81,21 @@ class _FieldDutyScreenState extends State<FieldDutyScreen> with SingleTickerProv
         _lastPunchTime = timeStr;
       });
 
+      String? punchNonce;
+      try {
+        final challengeRes = await ApiService().dio.get('/attendance/challenge');
+        punchNonce = challengeRes.data?['nonce']?.toString();
+      } catch (_) {}
+
       // Submit event to API
       await ApiService().dio.post('/attendance/event', data: {
         'eventType': _isPunchedIn ? 'CHECK_IN' : 'CHECK_OUT',
         'latitude': locResult.position!.latitude,
         'longitude': locResult.position!.longitude,
         'accuracyMeters': locResult.position!.accuracy,
+        'isMocked': locResult.position!.isMocked,
+        if (punchNonce != null) 'punchNonce': punchNonce,
+        'timestamp': DateTime.now().millisecondsSinceEpoch,
         'remarks': facePhotoUrl != null ? 'Field Duty Face ID Verified Punch' : 'Field Duty Mobile Location-Based Punch',
         'photoUrl': facePhotoUrl,
       });

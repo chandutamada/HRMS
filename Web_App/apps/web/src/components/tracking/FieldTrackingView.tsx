@@ -161,12 +161,10 @@ export default function FieldTrackingView({
   // Connect Socket.io with Auth Token and Infinite Reconnect
   useEffect(() => {
     const apiBase = process.env.NEXT_PUBLIC_API_URL?.replace('/api', '') || 'http://localhost:4000';
-    const token = typeof window !== 'undefined' ? localStorage.getItem('hrms_token') : null;
 
     const socket: Socket = io(`${apiBase}/tracking`, {
       transports: ['websocket', 'polling'],
-      auth: { token },
-      query: { token },
+      withCredentials: true,
       reconnection: true,
       reconnectionAttempts: 99,
       reconnectionDelay: 1000,
