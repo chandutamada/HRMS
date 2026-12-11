@@ -11,6 +11,7 @@ import '../screens/holiday_list_screen.dart';
 import '../screens/org_structure_screen.dart';
 import '../screens/circulars_screen.dart';
 import '../screens/settings_notification_screen.dart';
+import '../screens/tracking_screen.dart';
 
 class AppDrawer extends StatelessWidget {
   final Map<String, dynamic> userData;
@@ -160,22 +161,9 @@ class AppDrawer extends StatelessWidget {
                 else ...[
                   _buildDrawerItem(
                     context,
-                    icon: Icons.calendar_month_outlined,
-                    title: 'My Calendar',
-                    isSelected: currentRoute == 'My Calendar',
-                    onTap: () {
-                      Navigator.pop(context);
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(builder: (_) => MyCalendarScreen(userData: userData)),
-                      );
-                    },
-                  ),
-                  _buildDrawerItem(
-                    context,
                     icon: Icons.access_time_outlined,
-                    title: 'Attendance Logs',
-                    isSelected: currentRoute == 'Attendance Logs',
+                    title: 'Punch Logs',
+                    isSelected: currentRoute == 'Punch Logs',
                     onTap: () {
                       Navigator.pop(context);
                       Navigator.push(
@@ -184,20 +172,34 @@ class AppDrawer extends StatelessWidget {
                       );
                     },
                   ),
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.my_location_rounded,
+                    title: 'Live Location Tracking',
+                    isSelected: currentRoute == 'Live Location Tracking',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => TrackingScreen(userData: userData)),
+                      );
+                    },
+                  ),
                 ],
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.event_note_outlined,
-                  title: 'Holiday List',
-                  isSelected: currentRoute == 'Holiday List',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => HolidayListScreen(userData: userData)),
-                    );
-                  },
-                ),
+                if (!isCenturion)
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.event_note_outlined,
+                    title: 'Holiday List',
+                    isSelected: currentRoute == 'Holiday List',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => HolidayListScreen(userData: userData)),
+                      );
+                    },
+                  ),
                 if (!isCenturion)
                   _buildDrawerItem(
                     context,
@@ -226,42 +228,45 @@ class AppDrawer extends StatelessWidget {
                       );
                     },
                   ),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.language_outlined,
-                  title: 'Change Language',
-                  isSelected: currentRoute == 'Change Language',
-                  onTap: () {
-                    Navigator.pop(context);
-                    _showLanguageDialog(context);
-                  },
-                ),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.campaign_outlined,
-                  title: 'Circulars',
-                  isSelected: currentRoute == 'Circulars',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => CircularsScreen(userData: userData)),
-                    );
-                  },
-                ),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.settings_outlined,
-                  title: 'Setting/Notification',
-                  isSelected: currentRoute == 'Setting/Notification',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => SettingsNotificationScreen(userData: userData)),
-                    );
-                  },
-                ),
+                if (!isCenturion)
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.language_outlined,
+                    title: 'Change Language',
+                    isSelected: currentRoute == 'Change Language',
+                    onTap: () {
+                      Navigator.pop(context);
+                      _showLanguageDialog(context);
+                    },
+                  ),
+                if (!isCenturion)
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.campaign_outlined,
+                    title: 'Circulars',
+                    isSelected: currentRoute == 'Circulars',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => CircularsScreen(userData: userData)),
+                      );
+                    },
+                  ),
+                if (!isCenturion)
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.settings_outlined,
+                    title: 'Setting/Notification',
+                    isSelected: currentRoute == 'Setting/Notification',
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => SettingsNotificationScreen(userData: userData)),
+                      );
+                    },
+                  ),
                 _buildDrawerItem(
                   context,
                   icon: Icons.logout_rounded,

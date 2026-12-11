@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import 'package:intl/intl.dart';
 import 'package:battery_plus/battery_plus.dart';
 import 'package:geolocator/geolocator.dart';
+import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../services/location_service.dart';
 import '../services/tracking_service.dart';
@@ -226,11 +227,16 @@ class _AttendanceTabState extends State<AttendanceTab> {
     int? batteryLevel,
   ) {
     final bool isCheckIn = eventType == 'CHECK_IN';
-    final bool isLate = result['isLate'] == true;
+    final bool isFlexible =
+        result['timingStatus']?.toString().toUpperCase() == 'FLEXIBLE' ||
+        result['employmentType']?.toString().toUpperCase() == 'FIELD';
+    final bool isLate = !isFlexible && result['isLate'] == true;
     final String timeStr = result['time']?.toString() ?? DateFormat('hh:mm a').format(DateTime.now());
     final String officeName = result['officeName']?.toString() ?? 'Office Geofence';
     final String timingMsg = result['timingMessage']?.toString() ??
-        (isLate ? 'Punched in after grace period.' : 'Punched in on time within office hours (09:00 AM - 05:30 PM).');
+        (isFlexible
+            ? 'Flexible Field Hours: No fixed shift timing applied.'
+            : (isLate ? 'Punched in after grace period.' : 'Punched in on time within office hours (09:00 AM - 05:30 PM).'));
     final String totalWorkStr = result['totalWorkingHoursFormatted']?.toString() ??
         (result['totalWorkMinutes'] != null
             ? '${(result['totalWorkMinutes'] as int) ~/ 60} hrs ${(result['totalWorkMinutes'] as int) % 60} mins'
@@ -273,18 +279,24 @@ class _AttendanceTabState extends State<AttendanceTab> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
-                  color: isLate ? const Color(0xFFFEF3C7) : const Color(0xFFDCFCE7),
+                  color: isFlexible
+                      ? const Color(0xFFE0F2FE)
+                      : (isLate ? const Color(0xFFFEF3C7) : const Color(0xFFDCFCE7)),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                    color: isLate ? const Color(0xFFF59E0B) : const Color(0xFF22C55E),
+                    color: isFlexible
+                        ? const Color(0xFF0284C7)
+                        : (isLate ? const Color(0xFFF59E0B) : const Color(0xFF22C55E)),
                   ),
                 ),
                 child: Text(
-                  isLate ? 'LATE ARRIVAL' : 'ON TIME',
+                  isFlexible ? 'FLEXIBLE HOURS' : (isLate ? 'LATE ARRIVAL' : 'ON TIME'),
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.bold,
-                    color: isLate ? const Color(0xFFB45309) : const Color(0xFF15803D),
+                    color: isFlexible
+                        ? const Color(0xFF0369A1)
+                        : (isLate ? const Color(0xFFB45309) : const Color(0xFF15803D)),
                   ),
                 ),
               ),
@@ -467,21 +479,27 @@ class _AttendanceTabState extends State<AttendanceTab> {
 
   @override
   Widget build(BuildContext context) {
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
+    final employee = widget.userData['employee'] as Map<String, dynamic>? ?? {};
+    final rawWork = _todayStatus?['workLocationType']?.toString() ?? employee['workLocationType']?.toString();
+    final rawEmp = _todayStatus?['employmentType']?.toString() ?? employee['employmentType']?.toString();
+    final isField = isCenturion || rawWork == 'OFF_SITE' || rawEmp == 'FIELD';
     final isCheckedIn = _todayStatus?['isCheckedIn'] == true;
     final isCheckedOut = _todayStatus?['isCheckedOut'] == true;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
-        title: const Text('Attendance', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        title: Text(isCenturion ? 'Punch & Location Logs' : 'Attendance', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         backgroundColor: Colors.white,
         elevation: 0,
         actions: [
-          IconButton(
-            icon: const Icon(Icons.edit_calendar, color: Color(0xFF16A34A)),
-            tooltip: 'Request Correction',
-            onPressed: _showCorrectionDialog,
-          ),
+          if (!isCenturion)
+            IconButton(
+              icon: const Icon(Icons.edit_calendar, color: Color(0xFF16A34A)),
+              tooltip: 'Request Correction',
+              onPressed: _showCorrectionDialog,
+            ),
         ],
       ),
       body: SafeArea(
@@ -515,18 +533,26 @@ class _AttendanceTabState extends State<AttendanceTab> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(
-                            _todayStatus?['office']?['name'] ?? 'Office Geofence',
+                            isField
+                                ? (_todayStatus?['office']?['name'] ?? 'Field Location (Anytime)')
+                                : (_todayStatus?['office']?['name'] ?? 'Office Geofence'),
                             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
                           ),
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFDCFCE7),
+                              color: isField ? const Color(0xFFE0F2FE) : const Color(0xFFDCFCE7),
                               borderRadius: BorderRadius.circular(8),
                             ),
                             child: Text(
-                              '${_todayStatus?['office']?['radiusMeters'] ?? 50}m Radius',
-                              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF16A34A)),
+                              isField
+                                  ? 'Field / GPS Mode'
+                                  : '${_todayStatus?['office']?['radiusMeters'] ?? 50}m Radius',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: isField ? const Color(0xFF0369A1) : const Color(0xFF16A34A),
+                              ),
                             ),
                           ),
                         ],

@@ -7,8 +7,8 @@ import '../widgets/change_password_dialog.dart';
 import 'leave_tab.dart';
 import 'attendance_tab.dart';
 import 'login_screen.dart';
-import 'my_calendar_screen.dart';
 import 'payslips_screen.dart';
+import 'tracking_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
   final Map<String, dynamic> userData;
@@ -304,9 +304,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
       office = officeVal.toString();
     }
 
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(_userData);
+    final isFieldEmployee = isCenturion ||
+        employee['workLocationType'] == 'OFF_SITE' ||
+        employee['employmentType'] == 'FIELD';
     final shiftVal = employee['shift'];
-    String workingHours = '09:00 AM – 05:30 PM (Standard)';
-    if (shiftVal is Map) {
+    String workingHours = isFieldEmployee
+        ? 'Flexible Field Hours (No Fixed Shift)'
+        : '09:00 AM – 05:30 PM (Standard)';
+    if (!isFieldEmployee && shiftVal is Map) {
       final sStart = shiftVal['startTime']?.toString();
       final sEnd = shiftVal['endTime']?.toString();
       final sName = shiftVal['name']?.toString();
@@ -483,20 +489,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 const SizedBox(height: 16),
                 _buildInfoSection(
                   'HR RECORDS & SERVICES',
-                  CompanyUtils.isCenturionAdmissionStaff(_userData)
+                  isCenturion
                       ? [
                           _buildNavTile(
-                            Icons.calendar_month_rounded,
-                            'My Attendance Calendar',
-                            'Daily punch status (On Time, Late, Absent) & work hours',
-                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => MyCalendarScreen(userData: _userData))),
+                            Icons.access_time_rounded,
+                            'Punch Logs',
+                            'Daily punch-in / punch-out logs & GPS status',
+                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => AttendanceTab(userData: _userData))),
                           ),
                           const Divider(height: 16, color: Color(0xFFF1F5F9)),
                           _buildNavTile(
-                            Icons.access_time_rounded,
-                            'Attendance Logs',
-                            'Daily punch-in / punch-out logs & geofence status',
-                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => AttendanceTab(userData: _userData))),
+                            Icons.my_location_rounded,
+                            'Live Location Tracking',
+                            'Track active field route & GPS telemetry',
+                            () => Navigator.push(context, MaterialPageRoute(builder: (_) => TrackingScreen(userData: _userData))),
                           ),
                         ]
                       : [

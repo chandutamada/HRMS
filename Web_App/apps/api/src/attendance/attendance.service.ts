@@ -31,10 +31,41 @@ import {
 
 @Injectable()
 export class AttendanceService {
+  private static readonly MAX_OVERNIGHT_SHIFT_MS = 24 * 60 * 60 * 1000;
+
   constructor(
     private prisma: PrismaService,
     @Optional() private trackingGateway?: TrackingGateway,
   ) {}
+
+  private isFieldStaff(employee?: {
+    workLocationType?: string | null;
+    employmentType?: string | null;
+  } | null): boolean {
+    return (
+      employee?.workLocationType === 'OFF_SITE' ||
+      employee?.employmentType === 'FIELD'
+    );
+  }
+
+  private async findOpenFieldRecord(employeeId: string, now: Date) {
+    const earliestCheckIn = new Date(
+      now.getTime() - AttendanceService.MAX_OVERNIGHT_SHIFT_MS,
+    );
+    return this.prisma.attendanceRecord.findFirst({
+      where: {
+        employeeId,
+        firstCheckIn: { not: null, gte: earliestCheckIn },
+        lastCheckOut: null,
+      },
+      include: {
+        events: {
+          orderBy: { timestamp: 'desc' },
+        },
+      },
+      orderBy: { firstCheckIn: 'desc' },
+    });
+  }
 
   /**
    * Alias for punch() required by Enterprise specification
@@ -123,8 +154,8 @@ export class AttendanceService {
     
     // Differentiate between OFFICE and FIELD employees:
     // Field / GPS employees have workLocationType === 'OFF_SITE' or employmentType === 'FIELD'.
-    // They are completely exempt from geofencing and can punch in / punch out from anywhere.
-    const isFieldEmployee = employee.workLocationType === 'OFF_SITE' || (employee as any).employmentType === 'FIELD';
+    // They are completely exempt from geofencing and fixed shift punch timings.
+    const isFieldEmployee = this.isFieldStaff(employee as any);
     const isOfficeEmployee = !isFieldEmployee;
 
     if (dto.isMocked) {
@@ -158,13 +189,24 @@ export class AttendanceService {
     }).format(now);
     const today = new Date(`${istDateString}T00:00:00.000Z`);
 
-    // 3. Find or Create AttendanceRecord for Today
+    // 3. Find or Create AttendanceRecord for Today (or active overnight field shift on CHECK_OUT)
     let attendanceRecord = await this.prisma.attendanceRecord.findFirst({
       where: {
         employeeId: employee.id,
         date: today,
       },
     });
+
+    if (
+      dto.eventType === AttendanceEventType.CHECK_OUT &&
+      isFieldEmployee &&
+      !attendanceRecord?.firstCheckIn
+    ) {
+      const openFieldRecord = await this.findOpenFieldRecord(employee.id, now);
+      if (openFieldRecord) {
+        attendanceRecord = openFieldRecord;
+      }
+    }
 
     if (!attendanceRecord) {
       try {
@@ -310,8 +352,14 @@ export class AttendanceService {
           hour: '2-digit',
           minute: '2-digit',
         });
-        const isLate = attendanceRecord.isLate;
-        const lateMinutes = attendanceRecord.lateMinutes;
+        const isLate = isFieldEmployee ? false : attendanceRecord.isLate;
+        const lateMinutes = isFieldEmployee ? 0 : attendanceRecord.lateMinutes;
+        const timingStatus = isFieldEmployee ? 'FLEXIBLE' : (isLate ? 'LATE' : 'ON_TIME');
+        const existingTimingMessage = isFieldEmployee
+          ? `Flexible Field Hours: Checked in at ${prevCheckInTime}.`
+          : isLate
+            ? `Late by ${lateMinutes} mins (Shift begins at ${shiftStartTimeStr})`
+            : `On Time: Checked in at ${prevCheckInTime} within shift hours (${shiftStartTimeStr} - ${shiftEndTimeStr}).`;
 
         return {
           success: true,
@@ -324,10 +372,8 @@ export class AttendanceService {
           validationStatus,
           isLate,
           lateMinutes,
-          timingStatus: isLate ? 'LATE' : 'ON_TIME',
-          timingMessage: isLate
-            ? `Late by ${lateMinutes} mins (Shift begins at ${shiftStartTimeStr})`
-            : `On Time: Checked in at ${prevCheckInTime} within shift hours (${shiftStartTimeStr} - ${shiftEndTimeStr}).`,
+          timingStatus,
+          timingMessage: existingTimingMessage,
           batteryPercentage: dto.batteryPercentage,
           status: attendanceRecord.status,
           message: `Already checked in today at ${prevCheckInTime}.`,
@@ -337,40 +383,49 @@ export class AttendanceService {
         };
       }
 
-      // Late Calculation based on shift start (09:00 default) and grace period (30 mins)
-      const istHours = Number(
-        now.toLocaleTimeString('en-US', {
-          timeZone: 'Asia/Kolkata',
-          hour12: false,
-          hour: '2-digit',
-        }),
-      );
-      const istMinutes = Number(
-        now.toLocaleTimeString('en-US', {
-          timeZone: 'Asia/Kolkata',
-          hour12: false,
-          minute: '2-digit',
-        }),
-      );
-      const checkInMinutesOfDay = istHours * 60 + istMinutes;
+      let isLate = false;
+      let lateMinutes = 0;
+      let timingStatus: 'FLEXIBLE' | 'LATE' | 'ON_TIME' = 'FLEXIBLE';
+      let timingMessage = `Flexible Field Hours: Punched in at ${istTimeFormatted}. No fixed shift timing applied.`;
+      let geofenceRemark = 'Field check-in recorded (Flexible timing, GPS verified)';
 
-      // Default shift: 09:00 (540m) + grace 30m = 570m (09:30 AM)
-      const shiftStartMinutes = shift
-        ? parseInt(shift.startTime.split(':')[0]) * 60 + parseInt(shift.startTime.split(':')[1])
-        : 540;
-      const gracePeriod = shift?.gracePeriodMinutes ?? 30;
-      const lateThreshold = shiftStartMinutes + gracePeriod;
+      if (isOfficeEmployee) {
+        // Late Calculation based on shift start (09:00 default) and grace period (30 mins)
+        const istHours = Number(
+          now.toLocaleTimeString('en-US', {
+            timeZone: 'Asia/Kolkata',
+            hour12: false,
+            hour: '2-digit',
+          }),
+        );
+        const istMinutes = Number(
+          now.toLocaleTimeString('en-US', {
+            timeZone: 'Asia/Kolkata',
+            hour12: false,
+            minute: '2-digit',
+          }),
+        );
+        const checkInMinutesOfDay = istHours * 60 + istMinutes;
 
-      const isLate = checkInMinutesOfDay > lateThreshold;
-      const lateMinutes = isLate ? checkInMinutesOfDay - shiftStartMinutes : 0;
+        // Default shift: 09:00 (540m) + grace 30m = 570m (09:30 AM)
+        const shiftStartMinutes = shift
+          ? parseInt(shift.startTime.split(':')[0]) * 60 + parseInt(shift.startTime.split(':')[1])
+          : 540;
+        const gracePeriod = shift?.gracePeriodMinutes ?? 30;
+        const lateThreshold = shiftStartMinutes + gracePeriod;
 
-      const timingMessage = isLate
-        ? `Late Arrival: Punched in at ${istTimeFormatted} (${lateMinutes} mins late, Shift begins at ${shiftStartTimeStr})`
-        : `On Time: Punched in at ${istTimeFormatted} within shift hours (${shiftStartTimeStr} - ${shiftEndTimeStr}). Have a productive day!`;
+        isLate = checkInMinutesOfDay > lateThreshold;
+        lateMinutes = isLate ? checkInMinutesOfDay - shiftStartMinutes : 0;
+        timingStatus = isLate ? 'LATE' : 'ON_TIME';
 
-      const geofenceRemark = isWithin
-        ? (isLate ? `Late check-in by ${lateMinutes} minutes (Grace: ${gracePeriod}m)` : 'On-time check-in within geofence')
-        : `Check-in recorded outside 50m geofence (${Math.round(distanceMeters)}m from ${office.name})`;
+        timingMessage = isLate
+          ? `Late Arrival: Punched in at ${istTimeFormatted} (${lateMinutes} mins late, Shift begins at ${shiftStartTimeStr})`
+          : `On Time: Punched in at ${istTimeFormatted} within shift hours (${shiftStartTimeStr} - ${shiftEndTimeStr}). Have a productive day!`;
+
+        geofenceRemark = isWithin
+          ? (isLate ? `Late check-in by ${lateMinutes} minutes (Grace: ${gracePeriod}m)` : 'On-time check-in within geofence')
+          : `Check-in recorded outside 50m geofence (${Math.round(distanceMeters)}m from ${office.name})`;
+      }
 
       const updatedRecord = await this.prisma.attendanceRecord.update({
         where: { id: attendanceRecord.id },
@@ -445,7 +500,7 @@ export class AttendanceService {
         validationStatus,
         isLate,
         lateMinutes,
-        timingStatus: isLate ? 'LATE' : 'ON_TIME',
+        timingStatus,
         timingMessage,
         batteryPercentage: dto.batteryPercentage,
         status: updatedRecord.status,
@@ -478,7 +533,7 @@ export class AttendanceService {
         );
       }
 
-      const diffMs = now.getTime() - attendanceRecord.firstCheckIn.getTime();
+      const diffMs = Math.max(0, now.getTime() - attendanceRecord.firstCheckIn.getTime());
       const totalWorkMinutes = Math.floor(diffMs / (1000 * 60));
       const hours = Math.floor(totalWorkMinutes / 60);
       const mins = totalWorkMinutes % 60;
@@ -543,7 +598,9 @@ export class AttendanceService {
     }).format(now);
     const today = new Date(`${istDateString}T00:00:00.000Z`);
 
-    const record = await this.prisma.attendanceRecord.findFirst({
+    const isFieldEmployee = this.isFieldStaff(employee as any);
+
+    let record = await this.prisma.attendanceRecord.findFirst({
       where: {
         employeeId: user.employeeId,
         date: today,
@@ -555,7 +612,12 @@ export class AttendanceService {
       },
     });
 
-    const isFieldEmployee = employee?.workLocationType === 'OFF_SITE' || (employee as any)?.employmentType === 'FIELD';
+    if (isFieldEmployee && !record?.firstCheckIn) {
+      const openFieldRecord = await this.findOpenFieldRecord(user.employeeId, now);
+      if (openFieldRecord) {
+        record = openFieldRecord;
+      }
+    }
 
     return {
       date: istDateString,
@@ -564,6 +626,7 @@ export class AttendanceService {
       workLocationType: employee?.workLocationType || 'ON_SITE',
       employmentType: isFieldEmployee ? 'FIELD' : 'OFFICE',
       isOfficeEmployee: !isFieldEmployee,
+      flexibleTiming: isFieldEmployee,
       office: employee?.officeLocation
         ? {
             id: employee.officeLocation.id,

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'live_tracking_screen.dart';
+import '../core/utils/company_utils.dart';
 import '../services/tracking_service.dart';
 
 class TrackingScreen extends StatefulWidget {
@@ -59,8 +60,14 @@ class _TrackingScreenState extends State<TrackingScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final employeeName = widget.userData['user']?['email'] ?? 'Employee';
+    final employeeName = widget.userData['user']?['email'] ?? widget.userData['email'] ?? 'Employee';
+    final employee = widget.userData['employee'] as Map<String, dynamic>? ?? {};
+    final isCenturion = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
+    final isFieldEmployee = isCenturion ||
+        employee['workLocationType'] == 'OFF_SITE' ||
+        employee['employmentType'] == 'FIELD';
     final isWithinOfficeHours = _tracking.isWithinOfficeHoursStatus;
+    final bool isWindowActive = isFieldEmployee ? _tracking.isTracking : isWithinOfficeHours;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
@@ -127,13 +134,13 @@ class _TrackingScreenState extends State<TrackingScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Row(
+                        Row(
                           children: [
-                            Icon(Icons.schedule, color: Color(0xFF10B981), size: 16),
-                            SizedBox(width: 6),
+                            const Icon(Icons.schedule, color: Color(0xFF10B981), size: 16),
+                            const SizedBox(width: 6),
                             Text(
-                              'OFFICE HOURS WINDOW',
-                              style: TextStyle(
+                              isFieldEmployee ? 'FIELD DUTY TRACKING' : 'OFFICE HOURS WINDOW',
+                              style: const TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.bold,
                                 color: Color(0xFF94A3B8),
@@ -145,22 +152,24 @@ class _TrackingScreenState extends State<TrackingScreen> {
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                           decoration: BoxDecoration(
-                            color: isWithinOfficeHours
+                            color: isWindowActive
                                 ? const Color(0xFF064E3B)
                                 : const Color(0xFF451A03),
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(
-                              color: isWithinOfficeHours
+                              color: isWindowActive
                                   ? const Color(0xFF059669)
                                   : const Color(0xFFB45309),
                             ),
                           ),
                           child: Text(
-                            isWithinOfficeHours ? 'ACTIVE (TRACKING)' : 'OUTSIDE HOURS',
+                            isWindowActive
+                                ? 'ACTIVE (TRACKING)'
+                                : (isFieldEmployee ? 'STANDBY (PUNCH IN)' : 'OUTSIDE HOURS'),
                             style: TextStyle(
                               fontSize: 9,
                               fontWeight: FontWeight.bold,
-                              color: isWithinOfficeHours
+                              color: isWindowActive
                                   ? const Color(0xFF34D399)
                                   : const Color(0xFFFBBF24),
                             ),
@@ -169,9 +178,9 @@ class _TrackingScreenState extends State<TrackingScreen> {
                       ],
                     ),
                     const SizedBox(height: 8),
-                    const Text(
-                      '09:00 AM – 05:30 PM (IST)',
-                      style: TextStyle(
+                    Text(
+                      isFieldEmployee ? 'Flexible (Punch-In to Punch-Out)' : '09:00 AM – 05:30 PM (IST)',
+                      style: const TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.bold,
                         color: Colors.white,
@@ -180,7 +189,9 @@ class _TrackingScreenState extends State<TrackingScreen> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Monitored strictly within office hours (09:00 AM – 05:30 PM). Logged for: $employeeName',
+                      isFieldEmployee
+                          ? 'Live GPS tracking runs only between Punch-In and Punch-Out. Logged for: $employeeName'
+                          : 'Monitored strictly within office hours (09:00 AM – 05:30 PM). Logged for: $employeeName',
                       style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
                     ),
                   ],

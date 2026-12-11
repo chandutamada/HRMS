@@ -128,8 +128,11 @@ export class TrackingService {
     // 2. Validate office hours
     const isOfficeHours = this.isWithinOfficeHours(employee?.shift);
 
-    // 2b. For Field employees (OFF_SITE), tracking is active strictly from Punch-In until Punch-Out
-    if (employee && employee.workLocationType === 'OFF_SITE') {
+    // 2b. For Field employees (OFF_SITE / FIELD), tracking is active strictly from Punch-In until Punch-Out (including overnight shifts within 24h)
+    const isFieldEmployee =
+      employee?.workLocationType === 'OFF_SITE' ||
+      (employee as any)?.employmentType === 'FIELD';
+    if (employee && isFieldEmployee) {
       const now = new Date();
       const istDateString = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Kolkata',
@@ -143,7 +146,19 @@ export class TrackingService {
         where: { employeeId: employee.id, date: today },
       });
 
-      const isFieldTrackingActive = Boolean(todayRecord?.firstCheckIn && !todayRecord?.lastCheckOut);
+      let isFieldTrackingActive = Boolean(todayRecord?.firstCheckIn && !todayRecord?.lastCheckOut);
+      if (!isFieldTrackingActive && !todayRecord?.firstCheckIn) {
+        const earliestCheckIn = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+        const openRecord = await this.prisma.attendanceRecord.findFirst({
+          where: {
+            employeeId: employee.id,
+            firstCheckIn: { not: null, gte: earliestCheckIn },
+            lastCheckOut: null,
+          },
+          orderBy: { firstCheckIn: 'desc' },
+        });
+        isFieldTrackingActive = Boolean(openRecord);
+      }
       if (!isFieldTrackingActive) {
         return {
           success: true,

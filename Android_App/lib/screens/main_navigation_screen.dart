@@ -4,8 +4,8 @@ import 'home_tab.dart';
 import 'action_tab.dart';
 import 'explore_tab.dart';
 import 'engage_tab.dart';
-import 'my_calendar_screen.dart';
 import 'profile_screen.dart';
+import 'tracking_screen.dart';
 import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../services/location_service.dart';
@@ -41,7 +41,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     if (_isCenturionStaff) {
       _tabs = [
         HomeTab(userData: widget.userData),
-        MyCalendarScreen(userData: widget.userData, showBackButton: false),
+        TrackingScreen(userData: widget.userData),
         ProfileScreen(userData: widget.userData, showBackButton: false),
       ];
     } else {
@@ -137,9 +137,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                     label: 'Home',
                   ),
                   BottomNavigationBarItem(
-                    icon: Icon(Icons.calendar_month_outlined),
-                    activeIcon: Icon(Icons.calendar_month_rounded),
-                    label: 'Calendar',
+                    icon: Icon(Icons.my_location_outlined),
+                    activeIcon: Icon(Icons.my_location_rounded),
+                    label: 'Live Tracking',
                   ),
                   BottomNavigationBarItem(
                     icon: Icon(Icons.person_outline_rounded),

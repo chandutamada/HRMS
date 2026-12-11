@@ -18,6 +18,7 @@ import 'attendance_tab.dart';
 import 'leave_tab.dart';
 import 'circulars_screen.dart';
 import 'notifications_screen.dart';
+import 'tracking_screen.dart';
 
 class HomeTab extends StatefulWidget {
   final Map<String, dynamic> userData;
@@ -90,18 +91,20 @@ class _HomeTabState extends State<HomeTab> {
       // Graceful fallback
     }
 
-    // Fetch unread notifications count
-    try {
-      final notifRes = await ApiService().dio.get('/notifications/unread-count');
-      if (mounted) {
-        final count = (notifRes.data['data'] is Map ? notifRes.data['data']['count'] : notifRes.data['data'] ?? notifRes.data) as int? ?? 0;
-        setState(() {
-          _unreadNotifsCount = count;
-        });
-      }
-    } catch (_) {}
-
     final isCenturion = CompanyUtils.isCenturionAdmissionStaff(widget.userData);
+
+    // Fetch unread notifications count (skip for Centurion Admission Staff)
+    if (!isCenturion) {
+      try {
+        final notifRes = await ApiService().dio.get('/notifications/unread-count');
+        if (mounted) {
+          final count = (notifRes.data['data'] is Map ? notifRes.data['data']['count'] : notifRes.data['data'] ?? notifRes.data) as int? ?? 0;
+          setState(() {
+            _unreadNotifsCount = count;
+          });
+        }
+      } catch (_) {}
+    }
 
     // Fetch real leave count (skip for Centurion Admission Staff)
     if (!isCenturion) {
@@ -116,16 +119,18 @@ class _HomeTabState extends State<HomeTab> {
       } catch (_) {}
     }
 
-    // Fetch real circulars count
-    try {
-      final circRes = await ApiService().dio.get('/circulars');
-      if (mounted) {
-        final list = (circRes.data['data'] ?? circRes.data) as List<dynamic>? ?? [];
-        setState(() {
-          _circularsCount = list.length;
-        });
-      }
-    } catch (_) {}
+    // Fetch real circulars count (skip for Centurion Admission Staff)
+    if (!isCenturion) {
+      try {
+        final circRes = await ApiService().dio.get('/circulars');
+        if (mounted) {
+          final list = (circRes.data['data'] ?? circRes.data) as List<dynamic>? ?? [];
+          setState(() {
+            _circularsCount = list.length;
+          });
+        }
+      } catch (_) {}
+    }
 
     // Fetch dynamic celebrations (skip for Centurion Admission Staff)
     if (!isCenturion) {
@@ -400,11 +405,16 @@ class _HomeTabState extends State<HomeTab> {
     int? batteryLevel,
   ) {
     final bool isCheckIn = eventType == 'CHECK_IN';
-    final bool isLate = result['isLate'] == true;
+    final bool isFlexible =
+        result['timingStatus']?.toString().toUpperCase() == 'FLEXIBLE' ||
+        result['employmentType']?.toString().toUpperCase() == 'FIELD';
+    final bool isLate = !isFlexible && result['isLate'] == true;
     final String timeStr = result['time']?.toString() ?? DateFormat('hh:mm a').format(DateTime.now());
     final String officeName = result['officeName']?.toString() ?? 'Office Geofence';
     final String timingMsg = result['timingMessage']?.toString() ??
-        (isLate ? 'Punched in after grace period.' : 'Punched in on time within office hours (09:00 AM - 05:30 PM).');
+        (isFlexible
+            ? 'Flexible Field Hours: No fixed shift timing applied.'
+            : (isLate ? 'Punched in after grace period.' : 'Punched in on time within office hours (09:00 AM - 05:30 PM).'));
     final String totalWorkStr = result['totalWorkingHoursFormatted']?.toString() ??
         (result['totalWorkMinutes'] != null
             ? '${(result['totalWorkMinutes'] as int) ~/ 60} hrs ${(result['totalWorkMinutes'] as int) % 60} mins'
@@ -452,18 +462,24 @@ class _HomeTabState extends State<HomeTab> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
-                  color: isLate ? const Color(0xFFFEF3C7) : const Color(0xFFDCFCE7),
+                  color: isFlexible
+                      ? const Color(0xFFE0F2FE)
+                      : (isLate ? const Color(0xFFFEF3C7) : const Color(0xFFDCFCE7)),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                    color: isLate ? const Color(0xFFF59E0B) : const Color(0xFF22C55E),
+                    color: isFlexible
+                        ? const Color(0xFF0284C7)
+                        : (isLate ? const Color(0xFFF59E0B) : const Color(0xFF22C55E)),
                   ),
                 ),
                 child: Text(
-                  isLate ? 'LATE ARRIVAL' : 'ON TIME',
+                  isFlexible ? 'FLEXIBLE HOURS' : (isLate ? 'LATE ARRIVAL' : 'ON TIME'),
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.bold,
-                    color: isLate ? const Color(0xFFB45309) : const Color(0xFF15803D),
+                    color: isFlexible
+                        ? const Color(0xFF0369A1)
+                        : (isLate ? const Color(0xFFB45309) : const Color(0xFF15803D)),
                   ),
                 ),
               ),
@@ -676,52 +692,54 @@ class _HomeTabState extends State<HomeTab> {
                           ],
                         ),
                       ),
-                      // Notification Bell with Unread Badge
-                      InkWell(
-                        onTap: () async {
-                          await Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => NotificationsScreen(userData: widget.userData),
+                      // Notification Bell with Unread Badge (hidden for Centurion Admission Staff)
+                      if (!isCenturion) ...[
+                        InkWell(
+                          onTap: () async {
+                            await Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => NotificationsScreen(userData: widget.userData),
+                              ),
+                            );
+                            _fetchHomeData();
+                          },
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.18),
+                              borderRadius: BorderRadius.circular(12),
                             ),
-                          );
-                          _fetchHomeData();
-                        },
-                        borderRadius: BorderRadius.circular(12),
-                        child: Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.18),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              const Icon(Icons.notifications_none_rounded, color: Colors.white, size: 22),
-                              if (_unreadNotifsCount > 0)
-                                Positioned(
-                                  right: 6,
-                                  top: 6,
-                                  child: Container(
-                                    padding: const EdgeInsets.all(3),
-                                    decoration: const BoxDecoration(
-                                      color: Color(0xFFEF4444),
-                                      shape: BoxShape.circle,
-                                    ),
-                                    constraints: const BoxConstraints(minWidth: 14, minHeight: 14),
-                                    child: Text(
-                                      '$_unreadNotifsCount',
-                                      style: const TextStyle(fontSize: 8, fontWeight: FontWeight.bold, color: Colors.white),
-                                      textAlign: TextAlign.center,
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                const Icon(Icons.notifications_none_rounded, color: Colors.white, size: 22),
+                                if (_unreadNotifsCount > 0)
+                                  Positioned(
+                                    right: 6,
+                                    top: 6,
+                                    child: Container(
+                                      padding: const EdgeInsets.all(3),
+                                      decoration: const BoxDecoration(
+                                        color: Color(0xFFEF4444),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      constraints: const BoxConstraints(minWidth: 14, minHeight: 14),
+                                      child: Text(
+                                        '$_unreadNotifsCount',
+                                        style: const TextStyle(fontSize: 8, fontWeight: FontWeight.bold, color: Colors.white),
+                                        textAlign: TextAlign.center,
+                                      ),
                                     ),
                                   ),
-                                ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
+                        const SizedBox(width: 10),
+                      ],
                       InkWell(
                         onTap: () async {
                           final updated = await Navigator.push(
@@ -830,13 +848,19 @@ class _HomeTabState extends State<HomeTab> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            const Row(
+                            Row(
                               children: [
-                                Icon(Icons.access_time_rounded, size: 13, color: Color(0xFFD8B4FE)),
-                                SizedBox(width: 6),
+                                Icon(
+                                  isCenturion ? Icons.my_location_rounded : Icons.access_time_rounded,
+                                  size: 13,
+                                  color: const Color(0xFFD8B4FE),
+                                ),
+                                const SizedBox(width: 6),
                                 Text(
-                                  'Last working day: 00:00 AM — 12:00 AM',
-                                  style: TextStyle(
+                                  isCenturion
+                                      ? 'Flexible Field Hours • Live GPS'
+                                      : 'Last working day: 00:00 AM — 12:00 AM',
+                                  style: const TextStyle(
                                     fontSize: 11,
                                     color: Color(0xFFE9D5FF),
                                     fontWeight: FontWeight.w400,
@@ -847,12 +871,18 @@ class _HomeTabState extends State<HomeTab> {
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                               decoration: BoxDecoration(
-                                color: const Color(0xFF6B21A8),
+                                color: isCenturion && hasCheckedIn && !hasCheckedOut
+                                    ? const Color(0xFF16A34A)
+                                    : const Color(0xFF6B21A8),
                                 borderRadius: BorderRadius.circular(8),
                               ),
-                              child: const Text(
-                                'Present',
-                                style: TextStyle(
+                              child: Text(
+                                isCenturion
+                                    ? (hasCheckedIn && !hasCheckedOut
+                                        ? 'Tracking On'
+                                        : (hasCheckedOut ? 'Completed' : 'Standby'))
+                                    : 'Present',
+                                style: const TextStyle(
                                   fontSize: 10,
                                   fontWeight: FontWeight.bold,
                                   color: Colors.white,
@@ -941,18 +971,32 @@ class _HomeTabState extends State<HomeTab> {
                             );
                           },
                         ),
-                      _buildQuickActionCard(
-                        title: 'My Calendar',
-                        icon: Icons.calendar_today_rounded,
-                        iconColor: const Color(0xFF059669),
-                        bgColor: const Color(0xFFD1FAE5),
-                        onTap: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => MyCalendarScreen(userData: widget.userData)),
-                          );
-                        },
-                      ),
+                      if (!isCenturion)
+                        _buildQuickActionCard(
+                          title: 'My Calendar',
+                          icon: Icons.calendar_today_rounded,
+                          iconColor: const Color(0xFF059669),
+                          bgColor: const Color(0xFFD1FAE5),
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => MyCalendarScreen(userData: widget.userData)),
+                            );
+                          },
+                        )
+                      else
+                        _buildQuickActionCard(
+                          title: 'Live Tracking',
+                          icon: Icons.my_location_rounded,
+                          iconColor: const Color(0xFF7C3AED),
+                          bgColor: const Color(0xFFEDE9FE),
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => TrackingScreen(userData: widget.userData)),
+                            );
+                          },
+                        ),
                     ],
                   ),
                 ],
@@ -960,27 +1004,27 @@ class _HomeTabState extends State<HomeTab> {
             ),
             const SizedBox(height: 24),
 
-            // MY ACTIVITIES (matching Image 1)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'MY ACTIVITIES',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF64748B),
-                      letterSpacing: 0.5,
+            // MY ACTIVITIES (hidden for Centurion Admission Staff — no Leaves or Circulars)
+            if (!isCenturion) ...[
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'MY ACTIVITIES',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF64748B),
+                        letterSpacing: 0.5,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
+                    const SizedBox(height: 12),
 
-                  Row(
-                    children: [
-                      // Leave & Attendance with badge (hidden for Centurion Admission Staff)
-                      if (!isCenturion) ...[
+                    Row(
+                      children: [
+                        // Leave & Attendance with badge
                         Expanded(
                           child: InkWell(
                             onTap: () {
@@ -1031,64 +1075,64 @@ class _HomeTabState extends State<HomeTab> {
                           ),
                         ),
                         const SizedBox(width: 12),
-                      ],
 
-                      // Circulars Card
-                      Expanded(
-                        child: InkWell(
-                          onTap: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => CircularsScreen(userData: widget.userData)),
-                            );
-                          },
-                          borderRadius: BorderRadius.circular(16),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(color: const Color(0xFFE2E8F0)),
-                            ),
-                            child: Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFFEDE9FE),
-                                    borderRadius: BorderRadius.circular(10),
+                        // Circulars Card
+                        Expanded(
+                          child: InkWell(
+                            onTap: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(builder: (_) => CircularsScreen(userData: widget.userData)),
+                              );
+                            },
+                            borderRadius: BorderRadius.circular(16),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(color: const Color(0xFFE2E8F0)),
+                              ),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFEDE9FE),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: const Icon(Icons.campaign_rounded, color: Color(0xFF7C3AED), size: 18),
                                   ),
-                                  child: const Icon(Icons.campaign_rounded, color: Color(0xFF7C3AED), size: 18),
-                                ),
-                                const SizedBox(width: 10),
-                                const Expanded(
-                                  child: Text(
-                                    'Circulars',
-                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                  const SizedBox(width: 10),
+                                  const Expanded(
+                                    child: Text(
+                                      'Circulars',
+                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                    ),
                                   ),
-                                ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFFDCFCE7),
-                                    borderRadius: BorderRadius.circular(12),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFDCFCE7),
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      '$_circularsCount',
+                                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF16A34A)),
+                                    ),
                                   ),
-                                  child: Text(
-                                    '$_circularsCount',
-                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF16A34A)),
-                                  ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                ],
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(height: 24),
+              const SizedBox(height: 24),
+            ],
 
             // CELEBRATIONS (Dynamic real-time feed & birthdays - hidden for Centurion Admission Staff)
             if (!isCenturion)
