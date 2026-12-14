@@ -370,8 +370,14 @@ model Employee {
   email               String           @db.VarChar(120)
   phone               String?          @db.VarChar(30)
   gender              Gender?
-  workLocationType    WorkLocationType @default(ON_SITE)
-  employmentType      EmploymentType   @default(OFFICE)
+  workLocationType            WorkLocationType  @default(ON_SITE)
+  employmentType              EmploymentType    @default(OFFICE)
+  pendingWorkLocationType     WorkLocationType?
+  pendingEmploymentType       EmploymentType?
+  reclassificationRequestedBy String?           @db.VarChar(100)
+  reclassificationRequestedAt DateTime?
+  reclassificationApprovedBy  String?           @db.VarChar(100)
+  reclassificationApprovedAt  DateTime?
   dateOfBirth         DateTime?        @db.Date
   joiningDate         DateTime         @db.Date
   exitDate            DateTime?        @db.Date

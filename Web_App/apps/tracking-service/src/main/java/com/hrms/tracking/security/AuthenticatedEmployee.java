@@ -23,9 +23,20 @@ public class AuthenticatedEmployee implements UserDetails {
     private String employeeCode;
     private String employeeId;
     private String companyId;
+    private boolean isSuperAdmin;
 
     @Builder.Default
     private List<String> roles = new ArrayList<>();
+
+    public boolean isTrueSuperAdmin() {
+        return isSuperAdmin || (roles != null && roles.stream()
+                .anyMatch(r -> "SUPER_ADMIN".equalsIgnoreCase(r)));
+    }
+
+    public boolean isHrRole() {
+        return isTrueSuperAdmin() || (roles != null && roles.stream()
+                .anyMatch(r -> "HR_ADMIN".equalsIgnoreCase(r) || "HR_MANAGER".equalsIgnoreCase(r)));
+    }
 
     @Override
     public Collection<? extends GrantedAuthority> getAuthorities() {

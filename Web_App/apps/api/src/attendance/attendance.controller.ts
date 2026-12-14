@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { AttendanceService } from './attendance.service';
 import {
   RecordAttendanceEventDto,
@@ -42,6 +43,7 @@ export class AttendanceController {
   }
 
   @Get('challenge')
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @ApiOperation({ summary: 'Issue a short-lived single-use punch challenge nonce bound to user, session, and device' })
   getPunchChallenge(
     @CurrentUser() user: AuthenticatedUser,
@@ -72,6 +74,7 @@ export class AttendanceController {
   }
 
   @Post('event')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @ApiOperation({
     summary:
       'Record geofenced check-in or check-out (Validated using backend Haversine calculation against 50m office radius)',

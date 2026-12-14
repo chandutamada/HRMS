@@ -11,6 +11,8 @@ import com.hrms.tracking.security.AuthenticatedEmployee;
 import com.hrms.tracking.util.GeofenceUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -28,6 +30,9 @@ public class SessionSyncService {
     private final TrackingSessionRepository sessionRepository;
     private final RoutePointRepository routePointRepository;
     private final CheckpointRepository checkpointRepository;
+
+    @Autowired(required = false)
+    private TenantLookupService tenantLookupService;
 
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
 
@@ -51,12 +56,18 @@ public class SessionSyncService {
         LocalDateTime endTime = request.getEndTime() != null ? toLocalDateTime(request.getEndTime()) : null;
         boolean isOfficeHours = GeofenceUtil.isWithinOfficeHours(request.getStartTime());
 
-        // 1. Fetch or create TrackingSession
-        TrackingSession session = sessionRepository.findById(request.getId())
+        // 1. Fetch or create TrackingSession (prevent overwriting another user's session)
+        Optional<TrackingSession> existingOpt = sessionRepository.findById(request.getId());
+        if (existingOpt.isPresent() && !existingOpt.get().getUserId().equals(employee.getUserId())) {
+            throw new AccessDeniedException("Cannot modify another user's tracking session");
+        }
+        TrackingSession session = existingOpt
                 .orElseGet(() -> TrackingSession.builder()
                         .id(request.getId())
                         .userId(employee.getUserId())
-                        .employeeId(request.getEmployeeId() != null ? request.getEmployeeId() : employee.getEmployeeId())
+                        .employeeId(employee.getEmployeeId() != null
+                                ? employee.getEmployeeId()
+                                : (employee.isTrueSuperAdmin() ? request.getEmployeeId() : null))
                         .companyId(employee.getCompanyId())
                         .startTime(startTime)
                         .createdAt(LocalDateTime.now())
@@ -190,16 +201,32 @@ public class SessionSyncService {
      */
     @Transactional(readOnly = true)
     public List<SessionDetailDto> getSessions(AuthenticatedEmployee employee, String queryUserId) {
-        boolean isHrAdmin = employee.getRoles() != null && employee.getRoles().stream()
-                .anyMatch(r -> r.equalsIgnoreCase("HR_ADMIN") || r.equalsIgnoreCase("SUPER_ADMIN"));
+        boolean isHr = employee.isHrRole();
+        boolean isSuperAdmin = employee.isTrueSuperAdmin();
 
         List<TrackingSession> sessions;
-        if (isHrAdmin && queryUserId == null) {
-            sessions = employee.getCompanyId() != null
-                    ? sessionRepository.findByCompanyIdOrderByStartTimeDesc(employee.getCompanyId())
-                    : sessionRepository.findAll();
+        if (isHr && queryUserId == null) {
+            if (isSuperAdmin) {
+                sessions = sessionRepository.findAll();
+            } else {
+                if (employee.getCompanyId() == null) {
+                    return List.of();
+                }
+                sessions = sessionRepository.findByCompanyIdOrderByStartTimeDesc(employee.getCompanyId());
+            }
         } else {
-            String targetUserId = (isHrAdmin && queryUserId != null) ? queryUserId : employee.getUserId();
+            String targetUserId = (isHr && queryUserId != null) ? queryUserId : employee.getUserId();
+            if (!isHr && !employee.getUserId().equals(targetUserId)) {
+                throw new AccessDeniedException("Cannot view another employee's sessions");
+            }
+            if (isHr && !isSuperAdmin && !employee.getUserId().equals(targetUserId)) {
+                String targetCompany = tenantLookupService != null
+                        ? tenantLookupService.resolveCompanyId(targetUserId)
+                        : null;
+                if (employee.getCompanyId() == null || targetCompany == null || !employee.getCompanyId().equals(targetCompany)) {
+                    throw new AccessDeniedException("Cross-company session access denied");
+                }
+            }
             sessions = sessionRepository.findByUserIdOrderByStartTimeDesc(targetUserId);
         }
 
@@ -216,12 +243,17 @@ public class SessionSyncService {
 
         TrackingSession session = opt.get();
 
-        // Security check: Employee can only read their own sessions unless HR Admin
-        boolean isHrAdmin = employee.getRoles() != null && employee.getRoles().stream()
-                .anyMatch(r -> r.equalsIgnoreCase("HR_ADMIN") || r.equalsIgnoreCase("SUPER_ADMIN"));
+        boolean isHr = employee.isHrRole();
+        boolean isSuperAdmin = employee.isTrueSuperAdmin();
 
-        if (!isHrAdmin && !session.getUserId().equals(employee.getUserId())) {
-            return Optional.empty();
+        if (!isSuperAdmin) {
+            if (isHr) {
+                if (employee.getCompanyId() == null || !employee.getCompanyId().equals(session.getCompanyId())) {
+                    return Optional.empty();
+                }
+            } else if (!session.getUserId().equals(employee.getUserId())) {
+                return Optional.empty();
+            }
         }
 
         List<RoutePoint> points = routePointRepository.findBySessionIdOrderByTimestampAsc(sessionId);

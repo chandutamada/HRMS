@@ -9,6 +9,7 @@ import com.hrms.tracking.entity.TrackingSession;
 import com.hrms.tracking.repository.RoutePointRepository;
 import com.hrms.tracking.repository.TimelineStopRepository;
 import com.hrms.tracking.repository.TrackingSessionRepository;
+import com.hrms.tracking.security.AuthenticatedEmployee;
 import com.hrms.tracking.util.GeofenceUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -35,6 +36,7 @@ public class TimelineService {
     private final ReverseGeocodingService geocodingService;
     private final AsyncTrackingBatchService batchService;
     private final MapMatchingService mapMatchingService;
+    private final TenantLookupService tenantLookupService;
 
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
@@ -383,11 +385,23 @@ public class TimelineService {
         return detected;
     }
 
-    public List<EmployeeLiveDto> getLiveEmployees() {
+    public List<EmployeeLiveDto> getLiveEmployees(AuthenticatedEmployee caller) {
         Collection<LiveTelemetryPacket> telemetryList = batchService.getAllLatestTelemetry();
         List<EmployeeLiveDto> result = new ArrayList<>();
+        boolean isSuperAdmin = caller != null && caller.isTrueSuperAdmin();
+        String callerCompanyId = caller != null ? caller.getCompanyId() : null;
 
         for (LiveTelemetryPacket packet : telemetryList) {
+            if (!isSuperAdmin) {
+                String packetCompanyId = packet.getCompanyId();
+                if (packetCompanyId == null) {
+                    packetCompanyId = tenantLookupService.resolveCompanyId(packet.getUserId());
+                }
+                if (callerCompanyId == null || packetCompanyId == null || !callerCompanyId.equals(packetCompanyId)) {
+                    continue;
+                }
+            }
+
             result.add(EmployeeLiveDto.builder()
                     .id(packet.getUserId())
                     .userId(packet.getUserId())

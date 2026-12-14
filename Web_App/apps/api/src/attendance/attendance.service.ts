@@ -669,8 +669,20 @@ export class AttendanceService {
         );
       }
     } else {
-      // Field employees: bypass office geofence radius validation completely. Can punch-in and punch-out from anywhere.
+      // Field employees: bypass office geofence radius validation unless recently reclassified from ON_SITE -> FIELD
       validationStatus = GeofenceValidationStatus.VALID;
+      const reclassApprovedAt = (employee as any).reclassificationApprovedAt;
+      if (reclassApprovedAt && !isWithin) {
+        const windowHours = Math.max(
+          1,
+          Number(process.env.FIELD_RECLASSIFICATION_REVIEW_HOURS || 24),
+        );
+        const ageHours = (Date.now() - new Date(reclassApprovedAt).getTime()) / (1000 * 60 * 60);
+        if (ageHours >= 0 && ageHours <= windowHours) {
+          holdForReview = true;
+          suspicionNotes.push('[RecentFieldReclassification]');
+        }
+      }
     }
 
     const normalizedClientIp = this.normalizeIp(clientIp);

@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import * as path from 'path';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -28,9 +33,36 @@ export class FaceRecognitionService {
   private readonly logger = new Logger(FaceRecognitionService.name);
   private initPromise: Promise<void> | null = null;
   private initialized = false;
+  private activeJobs = 0;
+  private readonly waitQueue: Array<() => void> = [];
 
   static readonly DEFAULT_MAX_DISTANCE = 0.55;
   static readonly DESCRIPTOR_LENGTH = 128;
+
+  private async runWithConcurrencyCap<T>(fn: () => Promise<T>): Promise<T> {
+    const maxConcurrent = Math.max(1, Number(process.env.FACE_MAX_CONCURRENT_JOBS || 2));
+    const maxQueued = Math.max(1, Number(process.env.FACE_MAX_QUEUED_JOBS || 10));
+
+    if (this.activeJobs >= maxConcurrent) {
+      if (this.waitQueue.length >= maxQueued) {
+        throw new ServiceUnavailableException(
+          'Face verification engine is currently busy. Please retry in a few seconds.',
+        );
+      }
+      await new Promise<void>((resolve) => {
+        this.waitQueue.push(resolve);
+      });
+    }
+
+    this.activeJobs++;
+    try {
+      return await fn();
+    } finally {
+      this.activeJobs--;
+      const next = this.waitQueue.shift();
+      if (next) next();
+    }
+  }
 
   private async ensureInitialized(): Promise<void> {
     if (this.initialized) return;
@@ -69,51 +101,53 @@ export class FaceRecognitionService {
    * Rejects images containing zero faces or multiple faces.
    */
   async extractFaceDescriptor(imageBuffer: Buffer): Promise<FaceDescriptorResult> {
-    await this.ensureInitialized();
+    return this.runWithConcurrencyCap(async () => {
+      await this.ensureInitialized();
 
-    const { data, info } = await sharp(imageBuffer)
-      .rotate()
-      .resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true })
-      .removeAlpha()
-      .raw()
-      .toBuffer({ resolveWithObject: true });
+      const { data, info } = await sharp(imageBuffer)
+        .rotate()
+        .resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true })
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
 
-    const tensor = faceapi.tf.tensor3d(
-      new Uint8Array(data),
-      [info.height, info.width, 3],
-      'int32',
-    );
-
-    try {
-      const minConfidence = Number(process.env.FACE_DETECTION_MIN_CONFIDENCE || 0.5);
-      const detections = await faceapi
-        .detectAllFaces(tensor, new faceapi.SsdMobilenetv1Options({ minConfidence }))
-        .withFaceLandmarks()
-        .withFaceDescriptors();
-
-      if (!detections || detections.length === 0) {
-        throw new BadRequestException(
-          'No clear human face detected in the photo. Please face the camera directly in good lighting.',
-        );
-      }
-
-      if (detections.length > 1) {
-        throw new BadRequestException(
-          'Multiple faces detected in the photo. Only the employee punching in may appear.',
-        );
-      }
-
-      const det = detections[0];
-      const descriptor = Array.from(det.descriptor as Float32Array).map((v) =>
-        Number(v.toFixed(6)),
+      const tensor = faceapi.tf.tensor3d(
+        new Uint8Array(data),
+        [info.height, info.width, 3],
+        'int32',
       );
-      return {
-        descriptor,
-        detectionScore: Number(det.detection.score.toFixed(4)),
-      };
-    } finally {
-      tensor.dispose();
-    }
+
+      try {
+        const minConfidence = Number(process.env.FACE_DETECTION_MIN_CONFIDENCE || 0.5);
+        const detections = await faceapi
+          .detectAllFaces(tensor, new faceapi.SsdMobilenetv1Options({ minConfidence }))
+          .withFaceLandmarks()
+          .withFaceDescriptors();
+
+        if (!detections || detections.length === 0) {
+          throw new BadRequestException(
+            'No clear human face detected in the photo. Please face the camera directly in good lighting.',
+          );
+        }
+
+        if (detections.length > 1) {
+          throw new BadRequestException(
+            'Multiple faces detected in the photo. Only the employee punching in may appear.',
+          );
+        }
+
+        const det = detections[0];
+        const descriptor = Array.from(det.descriptor as Float32Array).map((v) =>
+          Number(v.toFixed(6)),
+        );
+        return {
+          descriptor,
+          detectionScore: Number(det.detection.score.toFixed(4)),
+        };
+      } finally {
+        tensor.dispose();
+      }
+    });
   }
 
   /**

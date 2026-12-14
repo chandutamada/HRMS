@@ -8,6 +8,7 @@ import {
   Query,
   UseGuards,
   Optional,
+  ForbiddenException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { TrackingService } from './tracking.service';
@@ -47,7 +48,10 @@ export class TrackingController {
     const accuracy = body.accuracy != null ? Number(body.accuracy) : undefined;
     const altitude = body.altitude != null ? Number(body.altitude) : undefined;
     const battery = body.battery != null ? Number(body.battery) : (body.batteryLevel != null ? Number(body.batteryLevel) : 100);
-    const employeeId = body.employeeId || user.employeeId;
+    const callerEmployeeId = user.employeeId;
+    if (body.employeeId && (!callerEmployeeId || body.employeeId !== callerEmployeeId)) {
+      throw new ForbiddenException('Cannot broadcast telemetry for another employee');
+    }
     const timestamp = body.timestamp || new Date().toISOString();
 
     const result = await this.trackingService.updateLiveLocation(
@@ -62,6 +66,7 @@ export class TrackingController {
       user,
     );
 
+    const employeeId = callerEmployeeId || (result?.data as any)?.employeeId;
     const telemetry = {
       employeeId,
       latitude: lat,

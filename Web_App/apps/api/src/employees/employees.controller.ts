@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiConsumes } from '@nestjs/swagger';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 import { EmployeesService } from './employees.service';
 import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -89,6 +90,7 @@ export class EmployeesController {
 
   @Post(':id/face')
   @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @UseInterceptors(FileInterceptor('file'))
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({ summary: 'Enroll employee reference face photo & descriptor for attendance verification (HR/Admin)' })
@@ -117,6 +119,22 @@ export class EmployeesController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.employeesService.resetTrustedDevices(id, user);
+  }
+
+  @Post(':id/reclassification/review')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Second-approver review for ON_SITE to FIELD reclassification' })
+  reviewFieldReclassification(
+    @Param('id') id: string,
+    @Body() body: { decision: 'APPROVE' | 'REJECT'; remarks?: string },
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.employeesService.reviewFieldReclassification(
+      id,
+      body?.decision,
+      user,
+      body?.remarks,
+    );
   }
 
   @Get('departments')

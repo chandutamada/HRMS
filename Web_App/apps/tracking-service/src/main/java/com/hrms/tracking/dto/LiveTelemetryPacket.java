@@ -10,6 +10,7 @@ import lombok.*;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class LiveTelemetryPacket {
     private String userId;
+    private String companyId;
     private String sessionId;
     private Double latitude;
     private Double longitude;

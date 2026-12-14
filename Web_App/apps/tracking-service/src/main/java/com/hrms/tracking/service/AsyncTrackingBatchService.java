@@ -29,6 +29,7 @@ public class AsyncTrackingBatchService {
 
     private final TrackingSessionRepository sessionRepository;
     private final RoutePointRepository routePointRepository;
+    private final TenantLookupService tenantLookupService;
 
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
 
@@ -133,11 +134,15 @@ public class AsyncTrackingBatchService {
                 String userId = sessionPoints.get(0).getUserId();
 
                 // Ensure tracking session exists in DB
+                String resolvedCompanyId = sessionPoints.get(0).getCompanyId() != null
+                        ? sessionPoints.get(0).getCompanyId()
+                        : tenantLookupService.resolveCompanyId(userId);
                 TrackingSession session = sessionRepository.findById(sessionId)
                         .orElseGet(() -> {
                             TrackingSession newSession = TrackingSession.builder()
                                     .id(sessionId)
                                     .userId(userId)
+                                    .companyId(resolvedCompanyId)
                                     .startTime(parseTimestamp(sessionPoints.get(0).getTimestamp()))
                                     .distanceKm(0.0)
                                     .areaName("Live Field Dispatch")

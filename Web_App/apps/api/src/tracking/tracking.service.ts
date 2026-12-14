@@ -368,10 +368,15 @@ export class TrackingService {
     user: AuthenticatedUser,
     filter?: { workLocationType?: WorkLocationType; search?: string; companyId?: string },
   ) {
-    const targetCompanyId = filter?.companyId || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const targetCompanyId = isSuperAdmin
+      ? filter?.companyId || user.activeCompanyId || undefined
+      : user.companyId;
     const whereClause: any = {};
     if (targetCompanyId) {
       whereClause.companyId = targetCompanyId;
+    } else if (!isSuperAdmin) {
+      throw new ForbiddenException('Company context required to view live locations');
     }
     if (filter?.workLocationType) {
       whereClause.workLocationType = filter.workLocationType;
@@ -638,17 +643,21 @@ export class TrackingService {
    * Get all tracking sessions for a user or all users (HR view)
    */
   async getSessions(user: AuthenticatedUser, targetUserId?: string, targetCompanyId?: string) {
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
     const isHrOrAdmin =
-      user.isSuperAdmin ||
-      user.roles.includes('SUPER_ADMIN') ||
+      isSuperAdmin ||
       user.roles.includes('HR_ADMIN') ||
       user.roles.includes('HR_MANAGER');
 
-    const effectiveCompanyId = targetCompanyId || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+    const effectiveCompanyId = isSuperAdmin
+      ? targetCompanyId || user.activeCompanyId || undefined
+      : user.companyId;
 
     const where: any = {};
     if (effectiveCompanyId) {
       where.companyId = effectiveCompanyId;
+    } else if (!isSuperAdmin) {
+      throw new ForbiddenException('Company context required to view tracking sessions');
     }
     if (!isHrOrAdmin || targetUserId) {
       where.userId = isHrOrAdmin && targetUserId ? targetUserId : user.id;
@@ -747,16 +756,102 @@ export class TrackingService {
       throw new ForbiddenException('Cannot modify employee from another company');
     }
 
-    const updated = await this.prisma.employee.update({
-      where: { id: employeeId },
-      data: {
-        workLocationType: dto.workLocationType,
-        employmentType: dto.workLocationType === 'OFF_SITE' ? 'FIELD' : 'OFFICE',
-      },
+    const switchingToField =
+      dto.workLocationType === WorkLocationType.OFF_SITE &&
+      (employee.workLocationType !== WorkLocationType.OFF_SITE ||
+        employee.employmentType !== 'FIELD');
+
+    if (switchingToField && !isSuperAdmin) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.employee.update({
+          where: { id: employeeId },
+          data: {
+            pendingWorkLocationType: WorkLocationType.OFF_SITE,
+            pendingEmploymentType: 'FIELD',
+            reclassificationRequestedBy: user.id,
+            reclassificationRequestedAt: new Date(),
+          },
+        });
+        await tx.auditLog?.create?.({
+          data: {
+            companyId: employee.companyId,
+            actorId: user.id,
+            actorEmail: user.email,
+            action: 'EMPLOYEE_FIELD_RECLASSIFICATION_REQUESTED',
+            entityName: 'Employee',
+            entityId: employeeId,
+            beforeJson: JSON.stringify({
+              workLocationType: employee.workLocationType,
+              employmentType: employee.employmentType,
+            }),
+            afterJson: JSON.stringify({
+              pendingWorkLocationType: WorkLocationType.OFF_SITE,
+              pendingEmploymentType: 'FIELD',
+            }),
+            reason: 'HR requested ON_SITE to OFF_SITE (FIELD) switch via tracking panel; awaiting second approver',
+          },
+        });
+      });
+
+      return {
+        success: true,
+        reclassificationPending: true,
+        employeeId: employee.id,
+        employeeCode: employee.employeeCode,
+        workLocationType: employee.workLocationType,
+        message:
+          'Switch to OFF_SITE (FIELD) has been staged and requires approval from a second HR admin or Super Admin.',
+      };
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const emp = await tx.employee.update({
+        where: { id: employeeId },
+        data: {
+          workLocationType: dto.workLocationType,
+          employmentType: dto.workLocationType === 'OFF_SITE' ? 'FIELD' : 'OFFICE',
+          pendingWorkLocationType: null,
+          pendingEmploymentType: null,
+          ...(switchingToField
+            ? {
+                reclassificationApprovedBy: user.id,
+                reclassificationApprovedAt: new Date(),
+              }
+            : {
+                reclassificationRequestedBy: null,
+                reclassificationRequestedAt: null,
+                reclassificationApprovedBy: null,
+                reclassificationApprovedAt: null,
+              }),
+        },
+      });
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: employee.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'EMPLOYEE_WORK_LOCATION_UPDATED',
+          entityName: 'Employee',
+          entityId: employeeId,
+          beforeJson: JSON.stringify({
+            workLocationType: employee.workLocationType,
+            employmentType: employee.employmentType,
+          }),
+          afterJson: JSON.stringify({
+            workLocationType: emp.workLocationType,
+            employmentType: emp.employmentType,
+          }),
+          reason: switchingToField
+            ? 'Super Admin approved ON_SITE to OFF_SITE (FIELD) switch'
+            : 'Work location switched to ON_SITE (OFFICE)',
+        },
+      });
+      return emp;
     });
 
     return {
       success: true,
+      reclassificationPending: false,
       employeeId: updated.id,
       employeeCode: updated.employeeCode,
       workLocationType: updated.workLocationType,

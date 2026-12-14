@@ -234,15 +234,21 @@ export default function TrackingPage() {
   const handleToggleWorkLocation = async (emp: any, newType: 'ON_SITE' | 'OFF_SITE') => {
     setIsSwitching(true);
     try {
-      await api.put(`/tracking/employee/${emp.id}/work-location`, {
+      const res = await api.put<any>(`/tracking/employee/${emp.id}/work-location`, {
         workLocationType: newType,
       });
-      setSwitchSuccessMessage(`Successfully updated ${emp.fullName} to ${newType === 'ON_SITE' ? 'On-Site (Office)' : 'Off-Site (Field)'}`);
+      setSwitchSuccessMessage(
+        res?.reclassificationPending
+          ? res.message || `Switch to Off-Site (Field) staged for ${emp.fullName}; awaiting second HR approval.`
+          : `Successfully updated ${emp.fullName} to ${newType === 'ON_SITE' ? 'On-Site (Office)' : 'Off-Site (Field)'}`
+      );
       setSwitchingEmployee(null);
       await fetchTrackingData(true);
-      setTimeout(() => setSwitchSuccessMessage(null), 4000);
-    } catch (err) {
+      setTimeout(() => setSwitchSuccessMessage(null), 5000);
+    } catch (err: any) {
       console.error('Failed to update work location type:', err);
+      setSwitchSuccessMessage(err?.message || 'Failed to update work location type');
+      setTimeout(() => setSwitchSuccessMessage(null), 5000);
     } finally {
       setIsSwitching(false);
     }

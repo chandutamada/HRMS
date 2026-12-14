@@ -89,8 +89,11 @@ export class TrackingTraccarController {
 
     if (!employee) return { status: 'employee_not_found', deviceId };
 
-    const lat = Number(payload.lat || payload.latitude);
-    const lon = Number(payload.lon || payload.longitude);
+    const lat = Number(payload.lat ?? payload.latitude);
+    const lon = Number(payload.lon ?? payload.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      return { status: 'ignored_invalid_coordinates' };
+    }
     const speedKmh = Number(payload.speed || 0) * 1.852; // knots to km/h
     const bearing = Number(payload.bearing || payload.course || 0);
     const battery = payload.batt ? Number(payload.batt) : null;
@@ -180,6 +183,10 @@ export class TrackingTraccarController {
     const fromIso = `${targetDate}T00:00:00Z`;
     const toIso = `${targetDate}T23:59:59Z`;
 
+    if (!employeeCode) {
+      return { success: false, waypoints: [], stops: [] };
+    }
+
     // Also look up employee and their latest attendance punch for duty status
     const employee = await this.prisma.employee.findFirst({
       where: {
@@ -191,7 +198,11 @@ export class TrackingTraccarController {
       },
     });
 
-    if (employee && !user.isSuperAdmin && !user.roles?.includes('SUPER_ADMIN')) {
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    if (!isSuperAdmin) {
+      if (!employee) {
+        return { success: false, waypoints: [], stops: [] };
+      }
       if (employee.companyId !== user.companyId) {
         throw new ForbiddenException('Access denied to another company tracking history');
       }
@@ -206,9 +217,10 @@ export class TrackingTraccarController {
       if (!authHeader) {
         throw new Error('Traccar credentials not configured');
       }
+      const traccarIdentifier = employee?.employeeCode || employeeCode;
       // 1. Resolve Device in Traccar
       const deviceRes = await fetch(
-        `${traccarHost}/api/devices?uniqueId=${encodeURIComponent(employeeCode)}`,
+        `${traccarHost}/api/devices?uniqueId=${encodeURIComponent(traccarIdentifier)}`,
         { headers: authHeader },
       );
 

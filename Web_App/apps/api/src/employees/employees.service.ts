@@ -475,7 +475,49 @@ export class EmployeesService {
       ...(restDto.reportingManagerId === '' ? { reportingManagerId: null } : {}),
     };
 
-    if (dataToUpdate.workLocationType) {
+    let reclassificationPending = false;
+    const requestedWorkLoc =
+      dataToUpdate.workLocationType ||
+      (dataToUpdate.employmentType
+        ? dataToUpdate.employmentType === 'FIELD'
+          ? 'OFF_SITE'
+          : 'ON_SITE'
+        : undefined);
+    const requestedEmpType =
+      dataToUpdate.employmentType ||
+      (dataToUpdate.workLocationType
+        ? dataToUpdate.workLocationType === 'OFF_SITE'
+          ? 'FIELD'
+          : 'OFFICE'
+        : undefined);
+
+    const currentlyOffice =
+      employee.workLocationType === 'ON_SITE' && (employee as any).employmentType !== 'FIELD';
+    const switchingToField =
+      currentlyOffice && (requestedWorkLoc === 'OFF_SITE' || requestedEmpType === 'FIELD');
+
+    if (switchingToField) {
+      const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+      if (isSuperAdmin) {
+        dataToUpdate.workLocationType = 'OFF_SITE';
+        dataToUpdate.employmentType = 'FIELD';
+        dataToUpdate.pendingWorkLocationType = null;
+        dataToUpdate.pendingEmploymentType = null;
+        dataToUpdate.reclassificationRequestedBy = null;
+        dataToUpdate.reclassificationRequestedAt = null;
+        dataToUpdate.reclassificationApprovedBy = user.id;
+        dataToUpdate.reclassificationApprovedAt = new Date();
+      } else {
+        // Require a second approver before removing office geofence enforcement
+        delete dataToUpdate.workLocationType;
+        delete dataToUpdate.employmentType;
+        dataToUpdate.pendingWorkLocationType = 'OFF_SITE';
+        dataToUpdate.pendingEmploymentType = 'FIELD';
+        dataToUpdate.reclassificationRequestedBy = user.id;
+        dataToUpdate.reclassificationRequestedAt = new Date();
+        reclassificationPending = true;
+      }
+    } else if (dataToUpdate.workLocationType) {
       dataToUpdate.employmentType = dataToUpdate.workLocationType === 'OFF_SITE' ? 'FIELD' : 'OFFICE';
     } else if (dataToUpdate.employmentType) {
       dataToUpdate.workLocationType = dataToUpdate.employmentType === 'FIELD' ? 'OFF_SITE' : 'ON_SITE';
@@ -578,10 +620,112 @@ export class EmployeesService {
         });
       }
 
+      if (switchingToField) {
+        await tx.auditLog?.create?.({
+          data: {
+            companyId: employee.companyId,
+            actorId: user.id,
+            actorEmail: user.email,
+            action: reclassificationPending
+              ? 'EMPLOYEE_FIELD_RECLASSIFICATION_REQUESTED'
+              : 'EMPLOYEE_FIELD_RECLASSIFIED',
+            entityName: 'Employee',
+            entityId: id,
+            afterJson: JSON.stringify({
+              pending: reclassificationPending,
+              requestedWorkLocationType: 'OFF_SITE',
+              requestedEmploymentType: 'FIELD',
+            }),
+            reason: reclassificationPending
+              ? 'ON_SITE to FIELD reclassification queued for second-approver review'
+              : 'Super Admin reclassified employee from ON_SITE to FIELD',
+          },
+        });
+      }
+
       return emp;
     });
 
-    return updated;
+    return {
+      ...updated,
+      reclassificationPending,
+    };
+  }
+
+  async reviewFieldReclassification(
+    id: string,
+    decision: 'APPROVE' | 'REJECT',
+    user: AuthenticatedUser,
+    remarks?: string,
+  ) {
+    if (decision !== 'APPROVE' && decision !== 'REJECT') {
+      throw new BadRequestException('Decision must be APPROVE or REJECT');
+    }
+
+    const employee = await this.prisma.employee.findUnique({ where: { id } });
+    if (!employee) {
+      throw new NotFoundException(`Employee with ID ${id} not found`);
+    }
+    if (!user.isSuperAdmin && employee.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot review employee from another company');
+    }
+    if (
+      (employee as any).pendingEmploymentType !== 'FIELD' &&
+      (employee as any).pendingWorkLocationType !== 'OFF_SITE'
+    ) {
+      throw new BadRequestException('No pending FIELD reclassification request for this employee');
+    }
+
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (
+      !isSuperAdmin &&
+      (employee as any).reclassificationRequestedBy &&
+      (employee as any).reclassificationRequestedBy === user.id
+    ) {
+      throw new ForbiddenException(
+        'Two-person rule: A different HR approver or Super Admin must approve this ON_SITE to FIELD reclassification.',
+      );
+    }
+
+    const now = new Date();
+    const isApprove = decision === 'APPROVE';
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.employee.update({
+        where: { id },
+        data: {
+          ...(isApprove
+            ? {
+                workLocationType: 'OFF_SITE',
+                employmentType: 'FIELD',
+                reclassificationApprovedBy: user.id,
+                reclassificationApprovedAt: now,
+              }
+            : {}),
+          pendingWorkLocationType: null,
+          pendingEmploymentType: null,
+          reclassificationRequestedBy: null,
+          reclassificationRequestedAt: null,
+        },
+      });
+
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: employee.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: isApprove
+            ? 'EMPLOYEE_FIELD_RECLASSIFICATION_APPROVED'
+            : 'EMPLOYEE_FIELD_RECLASSIFICATION_REJECTED',
+          entityName: 'Employee',
+          entityId: id,
+          afterJson: JSON.stringify({ decision, remarks, reviewedAt: now.toISOString() }),
+          reason: remarks || `HR ${decision.toLowerCase()} ON_SITE to FIELD reclassification`,
+        },
+      });
+
+      return updated;
+    });
   }
 
   async updateAvatar(
@@ -789,7 +933,13 @@ export class EmployeesService {
       errors: [] as { employeeCode: string; error: string }[],
     };
 
-    const targetCompanyId = user.activeCompanyId || user.companyId || (await this.prisma.company.findFirst())?.id;
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    const targetCompanyId = isSuperAdmin
+      ? user.activeCompanyId || user.companyId || (await this.prisma.company.findFirst())?.id
+      : user.companyId;
+    if (!targetCompanyId) {
+      throw new ForbiddenException('Company context required for bulk onboarding');
+    }
 
     for (const empDto of employees) {
       try {
@@ -804,7 +954,10 @@ export class EmployeesService {
         });
 
         if (existingEmp) {
-          await this.updateFromBulk(existingEmp.id, empDto, targetCompanyId);
+          if (!isSuperAdmin && existingEmp.companyId !== user.companyId) {
+            throw new ForbiddenException('Cannot modify an employee from another company');
+          }
+          await this.updateFromBulk(existingEmp.id, empDto, targetCompanyId, isSuperAdmin);
           results.updatedCount++;
           results.successCount++;
         } else {
@@ -823,7 +976,12 @@ export class EmployeesService {
     return results;
   }
 
-  async updateFromBulk(id: string, dto: CreateEmployeeDto, targetCompanyId?: string) {
+  async updateFromBulk(
+    id: string,
+    dto: CreateEmployeeDto,
+    targetCompanyId?: string,
+    isSuperAdmin = false,
+  ) {
     let designationId = dto.designationId || undefined;
     const desigTitle = dto.designationTitle?.trim() || (dto as any).designation?.trim();
     if (!designationId && desigTitle && targetCompanyId) {
@@ -870,7 +1028,7 @@ export class EmployeesService {
         departmentId,
         reportingManagerId,
         emergencyContactRelation: deviceId ? String(deviceId) : undefined,
-        workLocationType: dto.workLocationType || undefined,
+        ...(isSuperAdmin && dto.workLocationType ? { workLocationType: dto.workLocationType } : {}),
       },
     });
   }

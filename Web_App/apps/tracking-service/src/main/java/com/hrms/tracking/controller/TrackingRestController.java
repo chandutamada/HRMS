@@ -6,6 +6,7 @@ import com.hrms.tracking.dto.SessionSyncResponse;
 import com.hrms.tracking.dto.TimelineResponseDto;
 import com.hrms.tracking.security.AuthenticatedEmployee;
 import com.hrms.tracking.service.SessionSyncService;
+import com.hrms.tracking.service.TenantLookupService;
 import com.hrms.tracking.service.TimelineService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -24,10 +25,11 @@ public class TrackingRestController {
 
     private final TimelineService timelineService;
     private final SessionSyncService syncService;
+    private final TenantLookupService tenantLookupService;
 
     /**
      * GET /api/employees/live
-     * Fetches the latest known location of all active field employees
+     * Fetches the latest known location of active field employees scoped to caller's company
      */
     @GetMapping({"/api/employees/live", "/api/tracking/employees/live"})
     public ResponseEntity<List<EmployeeLiveDto>> getLiveEmployees(
@@ -35,12 +37,10 @@ public class TrackingRestController {
         if (employee == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
-        boolean isHr = employee.getRoles().stream()
-                .anyMatch(r -> r.equals("SUPER_ADMIN") || r.equals("HR_ADMIN") || r.equals("HR_MANAGER"));
-        if (!isHr) {
+        if (!employee.isHrRole()) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
-        List<EmployeeLiveDto> liveEmployees = timelineService.getLiveEmployees();
+        List<EmployeeLiveDto> liveEmployees = timelineService.getLiveEmployees(employee);
         return ResponseEntity.ok(liveEmployees);
     }
 
@@ -59,15 +59,25 @@ public class TrackingRestController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
 
-        boolean isHr = employee.getRoles().stream()
-                .anyMatch(r -> r.equals("SUPER_ADMIN") || r.equals("HR_ADMIN") || r.equals("HR_MANAGER"));
+        boolean isHr = employee.isHrRole();
+        String requestedId = (userId != null && !userId.isBlank())
+                ? userId
+                : (employeeId != null && !employeeId.isBlank() ? employeeId : employee.getUserId());
 
-        String targetUserId = (userId != null || employeeId != null)
-                ? (userId != null ? userId : employeeId)
-                : employee.getUserId();
+        TenantLookupService.TargetUserIdentity target =
+                tenantLookupService.resolveTargetIdentity(requestedId);
+        String targetUserId = target.userId() != null ? target.userId() : requestedId;
 
         if (!isHr && !employee.getUserId().equals(targetUserId)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+
+        if (isHr && !employee.isTrueSuperAdmin()) {
+            String callerCompany = employee.getCompanyId();
+            String targetCompany = target.companyId();
+            if (callerCompany == null || targetCompany == null || !callerCompany.equals(targetCompany)) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+            }
         }
 
         TimelineResponseDto timeline = timelineService.getTimeline(targetUserId, date);

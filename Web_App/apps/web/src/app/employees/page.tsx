@@ -449,6 +449,22 @@ export default function EmployeesPage() {
     }
   };
 
+  const handleReviewReclassification = async (decision: 'APPROVE' | 'REJECT') => {
+    if (!editingEmp) return;
+    try {
+      await api.post(`/employees/${editingEmp.id}/reclassification/review`, { decision });
+      setShowEditModal(false);
+      await fetchEmployees();
+      alert(
+        decision === 'APPROVE'
+          ? '✓ Employee reclassified to FIELD / OFF_SITE.'
+          : 'Reclassification request rejected.',
+      );
+    } catch (err: any) {
+      alert(err?.message || 'Failed to review reclassification');
+    }
+  };
+
   const handleResetDeviceBinding = async () => {
     if (!editingEmp) return;
     if (!confirm(`Reset bound mobile device for ${editingEmp.firstName} ${editingEmp.lastName}?`)) {
@@ -493,11 +509,17 @@ export default function EmployeesPage() {
         employmentType: editAttType === 'gps' ? 'FIELD' : 'OFFICE',
       };
 
-      await api.put(`/employees/${editingEmp.id}`, payload);
+      const updated: any = await api.put(`/employees/${editingEmp.id}`, payload);
 
       setShowEditModal(false);
       await fetchEmployees();
-      alert('✓ Employee details updated successfully!');
+      if (updated?.reclassificationPending) {
+        alert(
+          '✓ Profile updated. Switching this employee from ON_SITE to FIELD has been queued and requires a second HR approver or Super Admin.',
+        );
+      } else {
+        alert('✓ Employee details updated successfully!');
+      }
     } catch (err: any) {
       console.error('Failed to update employee:', err);
       setEditError(err.message || 'Failed to save changes.');
@@ -1305,6 +1327,34 @@ export default function EmployeesPage() {
                     ))}
                 </select>
               </div>
+
+              {(editingEmp?.pendingEmploymentType === 'FIELD' ||
+                editingEmp?.pendingWorkLocationType === 'OFF_SITE') && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                  <span className="font-semibold text-amber-900 block text-xs">
+                    Pending Field Reclassification (Two-Person Approval)
+                  </span>
+                  <p className="text-[11px] text-amber-800">
+                    Switching from ON_SITE to FIELD removes office geofence checks. Another HR approver or Super Admin must review:
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleReviewReclassification('APPROVE')}
+                      className="px-3 py-1 bg-emerald-600 text-white rounded-lg text-xs font-semibold hover:bg-emerald-700"
+                    >
+                      Approve FIELD Switch
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleReviewReclassification('REJECT')}
+                      className="px-3 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold hover:bg-rose-100"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Facial Enrolment & Device Binding Card */}
               <div className="p-3 rounded-xl bg-purple-50/60 border border-purple-100 space-y-2">

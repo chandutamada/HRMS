@@ -61,6 +61,7 @@ public class JwtTokenProvider {
         String employeeCode = claims.get("employeeCode", String.class);
         String employeeId = claims.get("employeeId", String.class);
         String companyId = claims.get("companyId", String.class);
+        Boolean isSuperAdmin = claims.get("isSuperAdmin", Boolean.class);
         List<String> roles = claims.get("roles", List.class);
 
         return AuthenticatedEmployee.builder()
@@ -69,6 +70,7 @@ public class JwtTokenProvider {
                 .employeeCode(employeeCode)
                 .employeeId(employeeId)
                 .companyId(companyId)
+                .isSuperAdmin(Boolean.TRUE.equals(isSuperAdmin))
                 .roles(roles != null ? roles : List.of("EMPLOYEE"))
                 .build();
     }

@@ -1,7 +1,10 @@
 import 'reflect-metadata';
-import { ForbiddenException, UnauthorizedException, BadRequestException, HttpException } from '@nestjs/common';
+import { ForbiddenException, UnauthorizedException, BadRequestException, HttpException, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Reflector, APP_GUARD } from '@nestjs/core';
+import { ThrottlerGuard } from '@nestjs/throttler';
+import { AttendanceController } from '../attendance/attendance.controller';
+import { EmployeesController } from '../employees/employees.controller';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import * as crypto from 'crypto';
@@ -16,6 +19,7 @@ import { AttendanceService } from '../attendance/attendance.service';
 import { AttendanceEventType, AttendanceStatus, GeofenceValidationStatus } from '@prisma/client';
 import { FaceRecognitionService } from '../common/services/face-recognition.service';
 import { TrackingTraccarController } from '../tracking/tracking-traccar.controller';
+import { TrackingController } from '../tracking/tracking.controller';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { TrackingService } from '../tracking/tracking.service';
 import { ShiftsController } from '../employees/shifts.controller';
@@ -293,7 +297,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     const appGuardClasses = providers
       .filter((p: any) => p?.provide === APP_GUARD)
       .map((p: any) => p.useClass);
-    expect(appGuardClasses).toEqual([JwtAuthGuard, CompanyIsolationGuard]);
+    expect(appGuardClasses).toEqual([ThrottlerGuard, JwtAuthGuard, CompanyIsolationGuard]);
 
     const hrCompB = {
       id: 'hr-b',
@@ -1188,5 +1192,259 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     }
 
     expect(inactiveErr).toBe(unknownErr);
+  });
+
+  // #2 Global ThrottlerGuard + strict per-route limits + FaceRecognitionService concurrency cap
+  it('#2 registers global ThrottlerGuard, strict attendance throttles, and caps concurrent face jobs', async () => {
+    const providers = Reflect.getMetadata('providers', AppModule) || [];
+    const globalGuards = providers
+      .filter((p: any) => p && typeof p === 'object' && p.provide === APP_GUARD)
+      .map((p: any) => p.useClass);
+    expect(globalGuards).toContain(ThrottlerGuard);
+
+    // Per-route strict throttle metadata on attendance/event, attendance/challenge, employees/:id/face
+    const challengeLimit = Reflect.getMetadata(
+      'THROTTLER:LIMITdefault',
+      AttendanceController.prototype.getPunchChallenge,
+    );
+    const eventLimit = Reflect.getMetadata(
+      'THROTTLER:LIMITdefault',
+      AttendanceController.prototype.recordEvent,
+    );
+    const faceEnrollLimit = Reflect.getMetadata(
+      'THROTTLER:LIMITdefault',
+      EmployeesController.prototype.enrollEmployeeFace,
+    );
+    expect(challengeLimit).toBeLessThanOrEqual(15);
+    expect(eventLimit).toBeLessThanOrEqual(10);
+    expect(faceEnrollLimit).toBeLessThanOrEqual(10);
+
+    // Concurrency cap in FaceRecognitionService rejects queue overflow with 503
+    process.env.FACE_MAX_CONCURRENT_JOBS = '1';
+    process.env.FACE_MAX_QUEUED_JOBS = '1';
+    const faceSvc = new FaceRecognitionService();
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((res) => {
+      releaseFirst = res;
+    });
+    const runCap = (faceSvc as any).runWithConcurrencyCap.bind(faceSvc);
+
+    const job1 = runCap(async () => {
+      await firstGate;
+      return 'ok1';
+    });
+    const job2 = runCap(async () => 'ok2');
+    await expect(runCap(async () => 'overflow')).rejects.toThrow(ServiceUnavailableException);
+
+    releaseFirst();
+    await expect(Promise.all([job1, job2])).resolves.toEqual(['ok1', 'ok2']);
+  });
+
+  // #3 Two-person approval for ON_SITE -> FIELD reclassification and recent-reclassification punch review
+  it('#3 requires second approver for ON_SITE -> FIELD switch and flags recent out-of-geofence punches', async () => {
+    const empRow: any = {
+      id: 'emp-1',
+      userId: 'u-emp-1',
+      companyId: 'comp-1',
+      employeeCode: 'EMP001',
+      workLocationType: 'ON_SITE',
+      employmentType: 'OFFICE',
+      pendingWorkLocationType: null,
+      pendingEmploymentType: null,
+      reclassificationRequestedBy: null,
+      reclassificationRequestedAt: null,
+    };
+
+    const prismaMock: any = {
+      employee: {
+        findUnique: jest.fn(async () => ({ ...empRow })),
+        update: jest.fn(async ({ data }: any) => {
+          Object.assign(empRow, data);
+          return { ...empRow };
+        }),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-1' }) },
+      $transaction: jest.fn(async (cb: any) => cb(prismaMock)),
+    };
+
+    const empService = new EmployeesService(prismaMock);
+    const hr1: any = { id: 'hr-1', email: 'hr1@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+    const hr2: any = { id: 'hr-2', email: 'hr2@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] };
+
+    // 1) HR1 switching ON_SITE -> FIELD queues pending reclassification (does NOT remove geofence yet)
+    const updateRes: any = await empService.update(
+      'emp-1',
+      { employmentType: 'FIELD' as any },
+      hr1,
+    );
+    expect(updateRes.reclassificationPending).toBe(true);
+    expect(empRow.workLocationType).toBe('ON_SITE');
+    expect(empRow.employmentType).toBe('OFFICE');
+    expect(empRow.pendingEmploymentType).toBe('FIELD');
+
+    // 2) Same HR1 cannot self-approve
+    await expect(
+      empService.reviewFieldReclassification('emp-1', 'APPROVE', hr1),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 3) Different HR2 approves -> now employee becomes FIELD / OFF_SITE with reclassificationApprovedAt set
+    const approved = await empService.reviewFieldReclassification('emp-1', 'APPROVE', hr2);
+    expect(approved.employmentType).toBe('FIELD');
+    expect(approved.workLocationType).toBe('OFF_SITE');
+    expect(approved.reclassificationApprovedAt).toBeInstanceOf(Date);
+
+    // 4) Out-of-geofence punch immediately after reclassification is held as SUSPICIOUS ([RecentFieldReclassification])
+    process.env.REQUIRE_PLAY_INTEGRITY = 'false';
+    const office = { id: 'off-1', name: 'HQ', latitude: 17.7, longitude: 83.3, radiusMeters: 50 };
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const validPng = Buffer.alloc(2500, 0);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(validPng, 0);
+    validPng.writeUInt32BE(160, 16);
+    validPng.writeUInt32BE(160, 20);
+    const validSelfie = `data:image/png;base64,${validPng.toString('base64')}`;
+    const selfieHash = crypto.createHash('sha256').update(validPng).digest('hex');
+
+    const enrolledDesc = new Array(128).fill(0.1);
+    const realFaceSvc = new FaceRecognitionService();
+    const faceMock = {
+      extractFaceDescriptor: jest.fn().mockResolvedValue({ descriptor: enrolledDesc, detectionScore: 0.99 }),
+      parseStoredDescriptor: jest.fn((raw: unknown) => realFaceSvc.parseStoredDescriptor(raw)),
+      compareDescriptors: jest.fn((a: number[], b: number[]) => realFaceSvc.compareDescriptors(a, b)),
+    } as unknown as FaceRecognitionService;
+
+    const attPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          ...empRow,
+          faceDescriptor: enrolledDesc,
+          officeLocation: office,
+          shift: { startTime: '09:00', endTime: '17:30', gracePeriodMinutes: 30 },
+        }),
+      },
+      trustedDevice: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'td-1', userId: 'u-emp-1', deviceId: 'dev-1', publicKeyPem, isActive: true }),
+        update: jest.fn().mockResolvedValue({ id: 'td-1' }),
+      },
+      officeLocation: { findMany: jest.fn().mockResolvedValue([office]) },
+      liveLocation: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn() },
+      attendanceEvent: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'evt-1' }) },
+      attendanceRecord: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'att-1', status: AttendanceStatus.ABSENT, firstCheckIn: null }),
+        update: jest.fn().mockResolvedValue({ id: 'att-1' }),
+      },
+    };
+    const attService = new AttendanceService(attPrisma, undefined, faceMock);
+    const empUser: any = {
+      id: 'u-emp-1',
+      email: 'e@co.com',
+      companyId: 'comp-1',
+      employeeId: 'emp-1',
+      roles: ['EMPLOYEE'],
+      permissions: [],
+      sessionId: 's-1',
+    };
+
+    const writeSpy = jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
+    try {
+      const ch = await attService.issuePunchChallenge(empUser, 'dev-1');
+      const ts = Date.now();
+      const sig = crypto
+        .sign(
+          'sha256',
+          Buffer.from(
+            AttendanceService.buildPunchSignaturePayload({
+              nonce: ch.nonce,
+              eventType: AttendanceEventType.CHECK_IN,
+              latitude: 18.2,
+              longitude: 83.4,
+              timestamp: ts,
+              selfieSha256: selfieHash,
+            }),
+            'utf8',
+          ),
+          privateKey,
+        )
+        .toString('base64');
+
+      const res: any = await attService.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: 18.2,
+          longitude: 83.4,
+          accuracyMeters: 10,
+          isMocked: false,
+          punchNonce: ch.nonce,
+          timestamp: ts,
+          deviceId: 'dev-1',
+          deviceSignature: sig,
+          photoUrl: validSelfie,
+        },
+        empUser,
+      );
+      expect(res.heldForReview).toBe(true);
+      expect(res.validationStatus).toBe(GeofenceValidationStatus.SUSPICIOUS);
+      expect(res.status).toBe(AttendanceStatus.ABSENT);
+      expect(res.reviewReasons).toContain('[RecentFieldReclassification]');
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
+  // #3b Tracking toggleWorkLocation cannot bypass two-person ON_SITE -> OFF_SITE (FIELD) approval
+  it('#3b TrackingService.toggleWorkLocation stages ON_SITE -> OFF_SITE for second approver and rejects cross-company bulk updates', async () => {
+    const empRow: any = {
+      id: 'emp-1',
+      userId: 'u-emp-1',
+      companyId: 'comp-1',
+      employeeCode: 'EMP001',
+      workLocationType: 'ON_SITE',
+      employmentType: 'OFFICE',
+    };
+    const prismaMock: any = {
+      employee: {
+        findUnique: jest.fn(async () => ({ ...empRow })),
+        findFirst: jest.fn(async () => ({ id: 'emp-other', companyId: 'comp-2', employeeCode: 'GT001', email: 'a@comp2.com' })),
+        update: jest.fn(async ({ data }: any) => Object.assign(empRow, data)),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-1' }) },
+      $transaction: jest.fn(async (cb: any) => cb(prismaMock)),
+    };
+
+    const trackingService = new TrackingService(prismaMock);
+    const hr1: any = { id: 'hr-1', email: 'hr1@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+    const toggleRes: any = await trackingService.toggleWorkLocation('emp-1', { workLocationType: 'OFF_SITE' as any }, hr1);
+    expect(toggleRes.reclassificationPending).toBe(true);
+    expect(empRow.workLocationType).toBe('ON_SITE');
+    expect(empRow.employmentType).toBe('OFFICE');
+
+    // bulkCreate must not update an existing employee belonging to another company
+    const empService = new EmployeesService(prismaMock);
+    const bulkRes = await empService.bulkCreate(
+      [{ employeeCode: 'GT001', email: 'a@comp2.com', firstName: 'Hack', lastName: 'User' } as any],
+      hr1,
+    );
+    expect(bulkRes.failedCount).toBe(1);
+    expect(bulkRes.updatedCount).toBe(0);
+    expect(bulkRes.errors[0].error).toContain('another company');
+  });
+
+  // #4 TrackingController.receiveFieldPing rejects forged employeeId telemetry injection
+  it('#4 TrackingController.receiveFieldPing binds employeeId to caller and rejects forged employeeId', async () => {
+    const trackingServiceMock: any = {
+      updateLiveLocation: jest.fn().mockResolvedValue({ data: { employeeId: 'emp-1' }, meta: {} }),
+      getGateway: jest.fn().mockReturnValue(undefined),
+    };
+    const controller = new TrackingController(trackingServiceMock, undefined);
+    const caller: any = { id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] };
+
+    await expect(
+      controller.receiveFieldPing(
+        { employeeId: 'emp-victim', latitude: 17.7, longitude: 83.3 },
+        caller,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+    expect(trackingServiceMock.updateLiveLocation).not.toHaveBeenCalled();
   });
 });
