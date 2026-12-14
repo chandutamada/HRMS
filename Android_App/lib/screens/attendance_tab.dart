@@ -31,6 +31,7 @@ class _AttendanceTabState extends State<AttendanceTab> {
   void initState() {
     super.initState();
     _fetchAttendance();
+    DeviceSecurityService().syncPrePunchLiveLocation();
   }
 
   Future<void> _fetchAttendance() async {

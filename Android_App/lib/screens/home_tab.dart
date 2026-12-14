@@ -43,6 +43,7 @@ class _HomeTabState extends State<HomeTab> {
   void initState() {
     super.initState();
     _fetchHomeData();
+    DeviceSecurityService().syncPrePunchLiveLocation();
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });

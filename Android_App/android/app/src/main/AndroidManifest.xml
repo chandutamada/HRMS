@@ -38,6 +38,11 @@
             android:name="com.google.android.geo.API_KEY"
             android:value="YOUR_GOOGLE_MAPS_ANDROID_API_KEY"/>
 
+        <!-- Google Cloud Project Number for Play Integrity API -->
+        <meta-data
+            android:name="com.hrms.mobile.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER"
+            android:value=""/>
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

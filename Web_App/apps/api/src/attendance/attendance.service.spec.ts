@@ -164,11 +164,15 @@ describe('AttendanceService - Flexible Field Staff Timing & Security Controls', 
     return prisma;
   }
 
+  const originalEnv = process.env;
+
   beforeEach(() => {
+    process.env = { ...originalEnv, REQUIRE_PLAY_INTEGRITY: 'false' };
     jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
   });
 
   afterEach(() => {
+    process.env = originalEnv;
     jest.restoreAllMocks();
     jest.useRealTimers();
   });

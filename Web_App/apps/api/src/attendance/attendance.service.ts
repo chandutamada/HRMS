@@ -72,14 +72,14 @@ export class AttendanceService {
   }
 
   /**
-   * Optional Google Play Integrity API attestation check.
-   * Enforced when REQUIRE_PLAY_INTEGRITY === 'true'.
+   * Google Play Integrity API attestation check.
+   * Enforced by default unless REQUIRE_PLAY_INTEGRITY === 'false'.
    */
   private async verifyPlayIntegrity(
     integrityToken?: string,
     expectedBinding?: string,
   ): Promise<void> {
-    if (process.env.REQUIRE_PLAY_INTEGRITY !== 'true') {
+    if (process.env.REQUIRE_PLAY_INTEGRITY === 'false') {
       return;
     }
 
@@ -138,7 +138,7 @@ export class AttendanceService {
           'App attestation failed: Device failed Play Integrity checks.',
         );
       }
-      if (expectedBinding && reqNonce && reqNonce !== expectedBinding) {
+      if (expectedBinding && reqNonce !== expectedBinding) {
         throw new ForbiddenException(
           'App attestation failed: Integrity token nonce mismatch.',
         );
@@ -699,6 +699,31 @@ export class AttendanceService {
       isOfficeEmployee,
     );
     if (!locationCheck.corroborated && locationCheck.reason) {
+      if (process.env.REJECT_UNCORROBORATED_OFFICE_PUNCH !== 'false') {
+        await this.prisma.auditLog
+          ?.create?.({
+            data: {
+              companyId: employee.companyId,
+              actorId: user.id,
+              actorEmail: user.email,
+              action: 'ATTENDANCE_PUNCH_REJECTED_UNCORROBORATED',
+              entityName: 'Employee',
+              entityId: employee.id,
+              afterJson: JSON.stringify({
+                eventType: dto.eventType,
+                latitude: dto.latitude,
+                longitude: dto.longitude,
+                reason: locationCheck.reason,
+              }),
+              reason: `Rejected uncorroborated office punch: ${locationCheck.reason}`,
+            },
+          })
+          .catch(() => undefined);
+
+        throw new BadRequestException(
+          `Punch rejected: Uncorroborated office location (${locationCheck.reason}). Ensure live location telemetry is active or submit an attendance correction request for HR approval.`,
+        );
+      }
       holdForReview = true;
       suspicionNotes.push(locationCheck.reason);
     }

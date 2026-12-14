@@ -13,6 +13,8 @@ import android.util.Base64
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.google.android.play.core.integrity.IntegrityManagerFactory
+import com.google.android.play.core.integrity.IntegrityTokenRequest
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -104,6 +106,10 @@ class MainActivity : FlutterFragmentActivity() {
                         result.error("SIGN_ERROR", e.message, null)
                     }
                 }
+                "requestPlayIntegrityToken" -> {
+                    val nonce = call.argument<String>("nonce") ?: ""
+                    requestPlayIntegrityToken(nonce, result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -168,6 +174,36 @@ class MainActivity : FlutterFragmentActivity() {
         signer.update(fullPayload.toByteArray(Charsets.UTF_8))
         val sigBytes = signer.sign()
         return Base64.encodeToString(sigBytes, Base64.NO_WRAP)
+    }
+
+    private fun requestPlayIntegrityToken(nonce: String, result: MethodChannel.Result) {
+        if (nonce.isBlank()) {
+            result.success(null)
+            return
+        }
+        try {
+            val appInfo = packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
+            val rawProjectNum = appInfo.metaData?.get("com.hrms.mobile.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER")?.toString()?.trim()
+            val projectNum = rawProjectNum?.toLongOrNull()
+
+            val integrityManager = IntegrityManagerFactory.create(applicationContext)
+            val reqBuilder = IntegrityTokenRequest.builder().setNonce(nonce)
+            if (projectNum != null && projectNum > 0L) {
+                reqBuilder.setCloudProjectNumber(projectNum)
+            }
+
+            integrityManager.requestIntegrityToken(reqBuilder.build())
+                .addOnSuccessListener { response ->
+                    result.success(response.token())
+                }
+                .addOnFailureListener { e ->
+                    Log.w(TAG, "Play Integrity token request failed: ${e.message}")
+                    result.success(null)
+                }
+        } catch (e: Exception) {
+            Log.w(TAG, "Play Integrity unavailable: ${e.message}")
+            result.success(null)
+        }
     }
 
     @Synchronized

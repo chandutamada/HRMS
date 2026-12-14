@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'api_service.dart';
+import 'location_service.dart';
 
 class DeviceIdentity {
   final String deviceId;
@@ -42,9 +43,21 @@ class DeviceSecurityService {
     return _cachedIdentity!;
   }
 
+  Future<String?> requestPlayIntegrityToken(String nonce) async {
+    try {
+      final token = await _channel.invokeMethod<String>('requestPlayIntegrityToken', {
+        'nonce': nonce,
+      });
+      if (token != null && token.isNotEmpty) return token;
+    } catch (_) {}
+    return null;
+  }
+
   Future<DeviceIdentity> ensureDeviceRegistered({bool force = false}) async {
     final identity = await getOrCreateIdentity();
     if (_registeredThisSession && !force) return identity;
+
+    final integrityToken = await requestPlayIntegrityToken(identity.deviceId);
 
     await ApiService().dio.post(
       '/attendance/device/register',
@@ -53,6 +66,7 @@ class DeviceSecurityService {
         'publicKeyPem': identity.publicKeyPem,
         'deviceModel': identity.deviceModel,
         'osVersion': identity.osVersion,
+        if (integrityToken != null) 'integrityToken': integrityToken,
       },
     );
     _registeredThisSession = true;
@@ -61,6 +75,24 @@ class DeviceSecurityService {
 
   void clearRegistrationCache() {
     _registeredThisSession = false;
+  }
+
+  Future<void> syncPrePunchLiveLocation() async {
+    try {
+      final locResult = await LocationService.getCurrentLocation();
+      if (!locResult.success || locResult.position == null || locResult.position!.isMocked) {
+        return;
+      }
+      final pos = locResult.position!;
+      await ApiService().dio.post(
+        '/tracking/live',
+        data: {
+          'latitude': pos.latitude,
+          'longitude': pos.longitude,
+          'accuracy': pos.accuracy,
+        },
+      );
+    } catch (_) {}
   }
 
   Future<dynamic> submitSignedAttendanceEvent({
@@ -100,6 +132,8 @@ class DeviceSecurityService {
       throw Exception('Failed to sign punch request with device keystore');
     }
 
+    final integrityToken = await requestPlayIntegrityToken(nonce);
+
     return ApiService().dio.post(
       '/attendance/event',
       data: {
@@ -113,6 +147,7 @@ class DeviceSecurityService {
         'timestamp': timestamp,
         'deviceId': identity.deviceId,
         'deviceSignature': signature,
+        if (integrityToken != null) 'integrityToken': integrityToken,
         'deviceModel': identity.deviceModel,
         'osVersion': identity.osVersion,
         if (remarks != null) 'remarks': remarks,

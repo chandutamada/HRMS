@@ -408,6 +408,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
 
   // #A1 Attendance anti-spoofing: image validation, GPS velocity jump, single-use bound nonce, timestamp drift
   it('#A1 rejects 1x1 PNG selfies, arbitrary selfie strings, GPS velocity jumps, and replayed nonces', async () => {
+    process.env.REQUIRE_PLAY_INTEGRITY = 'false';
     const office = { id: 'off-1', name: 'HQ', latitude: 17.7291, longitude: 83.3087, radiusMeters: 50 };
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -755,6 +756,13 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
 
     const service = new AttendanceService(prismaMock, undefined, faceMock);
 
+    // 0) Play Integrity is enforced BY DEFAULT on device/register when REQUIRE_PLAY_INTEGRITY is unset
+    await expect(
+      service.registerTrustedDevice({ deviceId: 'dev-A', publicKeyPem: pubA }, user),
+    ).rejects.toThrow(/Google Play Integrity token is required/i);
+
+    process.env.REQUIRE_PLAY_INTEGRITY = 'false';
+
     // 1) Bind device A (TOFU), then reject device B from hijacking the account
     await expect(
       service.registerTrustedDevice({ deviceId: 'dev-A', publicKeyPem: pubA }, user),
@@ -858,7 +866,12 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
 
     const writeSpy = jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
     try {
-      // 5) Valid signature + mismatched face is hard-rejected (403)
+      // 5) Valid signature + corroborating location + mismatched face is hard-rejected (403)
+      prismaMock.liveLocation.findUnique.mockResolvedValueOnce({
+        latitude: office.latitude,
+        longitude: office.longitude,
+        updatedAt: new Date(Date.now() - 60 * 1000),
+      });
       const chFace = await service.issuePunchChallenge(user, 'dev-A');
       const tsFace = Date.now();
       const sigFace = crypto
@@ -897,7 +910,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
         ),
       ).rejects.toThrow(/Selfie face verification failed/i);
 
-      // 6) Matching face with NO prior liveLocation holds punch as SUSPICIOUS (ABSENT, NOT VALID/PRESENT)
+      // 6) Matching face with NO prior liveLocation is REJECTED (400) by default (does not record VALID/PRESENT)
       (faceMock.extractFaceDescriptor as jest.Mock).mockResolvedValueOnce({
         descriptor: enrolledDesc,
         detectionScore: 0.99,
@@ -922,6 +935,73 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
         )
         .toString('base64');
 
+      await expect(
+        service.recordAttendanceEvent(
+          {
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            accuracyMeters: 10,
+            isMocked: false,
+            punchNonce: chCold.nonce,
+            timestamp: tsCold,
+            deviceId: 'dev-A',
+            deviceSignature: sigCold,
+            photoUrl: validSelfie,
+          },
+          user,
+        ),
+      ).rejects.toThrow(/Uncorroborated office location/i);
+      expect(prismaMock.auditLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'ATTENDANCE_PUNCH_REJECTED_UNCORROBORATED',
+          }),
+        }),
+      );
+
+      // 7) With corroborating liveLocation, an unenrolled employee face is held as SUSPICIOUS (ABSENT) until HR approves
+      prismaMock.liveLocation.findUnique.mockResolvedValueOnce({
+        latitude: office.latitude,
+        longitude: office.longitude,
+        updatedAt: new Date(Date.now() - 60 * 1000),
+      });
+      prismaMock.employee.findUnique.mockResolvedValueOnce({
+        id: 'emp-1',
+        companyId: 'comp-1',
+        firstName: 'Test',
+        lastName: 'User',
+        employeeCode: 'T001',
+        workLocationType: 'ON_SITE',
+        employmentType: 'OFFICE',
+        faceDescriptor: null,
+        officeLocation: office,
+        shift: { startTime: '09:00', endTime: '17:30', gracePeriodMinutes: 30 },
+      });
+      (faceMock.extractFaceDescriptor as jest.Mock).mockResolvedValueOnce({
+        descriptor: enrolledDesc,
+        detectionScore: 0.99,
+      });
+      const chUnenrolled = await service.issuePunchChallenge(user, 'dev-A');
+      const tsUnenrolled = Date.now();
+      const sigUnenrolled = crypto
+        .sign(
+          'sha256',
+          Buffer.from(
+            AttendanceService.buildPunchSignaturePayload({
+              nonce: chUnenrolled.nonce,
+              eventType: AttendanceEventType.CHECK_IN,
+              latitude: office.latitude,
+              longitude: office.longitude,
+              timestamp: tsUnenrolled,
+              selfieSha256: selfieHash,
+            }),
+            'utf8',
+          ),
+          devA.privateKey,
+        )
+        .toString('base64');
+
       const heldRes: any = await service.recordAttendanceEvent(
         {
           eventType: AttendanceEventType.CHECK_IN,
@@ -929,10 +1009,10 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           longitude: office.longitude,
           accuracyMeters: 10,
           isMocked: false,
-          punchNonce: chCold.nonce,
-          timestamp: tsCold,
+          punchNonce: chUnenrolled.nonce,
+          timestamp: tsUnenrolled,
           deviceId: 'dev-A',
-          deviceSignature: sigCold,
+          deviceSignature: sigUnenrolled,
           photoUrl: validSelfie,
         },
         user,
@@ -941,13 +1021,13 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
       expect(heldRes.heldForReview).toBe(true);
       expect(heldRes.validationStatus).toBe(GeofenceValidationStatus.SUSPICIOUS);
       expect(heldRes.status).toBe(AttendanceStatus.ABSENT);
-      expect(heldRes.reviewReasons).toContain('[NoCorroboratingLiveLocation]');
+      expect(heldRes.reviewReasons).toContain('[FaceNotEnrolled]');
 
-      // 7) HR approves flagged punch -> promotes event to VALID and AttendanceRecord to PRESENT
+      // 8) HR approves flagged punch -> promotes event to VALID and AttendanceRecord to PRESENT
       prismaMock.attendanceEvent.findUnique.mockResolvedValueOnce({
         id: 'evt-held-1',
         eventType: AttendanceEventType.CHECK_IN,
-        timestamp: new Date(tsCold),
+        timestamp: new Date(tsUnenrolled),
         isWithinGeofence: true,
         distanceMeters: 0,
         attendanceRecord: { id: 'att-1', firstCheckIn: null, isLate: false, lateMinutes: 0 },
@@ -973,8 +1053,13 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
         }),
       );
 
-      // 8) When REQUIRE_PLAY_INTEGRITY=true, requests without integrityToken are rejected
-      process.env.REQUIRE_PLAY_INTEGRITY = 'true';
+      // 9) When REQUIRE_PLAY_INTEGRITY is unset (default ON), attendance/event without integrityToken is rejected
+      delete process.env.REQUIRE_PLAY_INTEGRITY;
+      prismaMock.liveLocation.findUnique.mockResolvedValueOnce({
+        latitude: office.latitude,
+        longitude: office.longitude,
+        updatedAt: new Date(Date.now() - 60 * 1000),
+      });
       const chAttest = await service.issuePunchChallenge(user, 'dev-A');
       const tsAttest = Date.now();
       const sigAttest = crypto
