@@ -14,6 +14,8 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { AttendanceService } from './attendance.service';
 import {
   RecordAttendanceEventDto,
+  RegisterDeviceDto,
+  ReviewAttendanceEventDto,
   RequestCorrectionDto,
   ReviewCorrectionDto,
   ManualAttendanceOverrideDto,
@@ -30,10 +32,43 @@ import { CurrentUser, AuthenticatedUser } from '../common/decorators/current-use
 export class AttendanceController {
   constructor(private readonly attendanceService: AttendanceService) {}
 
+  @Post('device/register')
+  @ApiOperation({ summary: 'Bind mobile device public key to user account (Trust-On-First-Use)' })
+  registerDevice(
+    @Body() dto: RegisterDeviceDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.attendanceService.registerTrustedDevice(dto, user);
+  }
+
   @Get('challenge')
-  @ApiOperation({ summary: 'Issue a short-lived single-use punch challenge nonce' })
-  getPunchChallenge(@CurrentUser() user: AuthenticatedUser) {
-    return this.attendanceService.issuePunchChallenge(user);
+  @ApiOperation({ summary: 'Issue a short-lived single-use punch challenge nonce bound to user, session, and device' })
+  getPunchChallenge(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('deviceId') deviceId?: string,
+  ) {
+    return this.attendanceService.issuePunchChallenge(user, deviceId);
+  }
+
+  @Get('flagged')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'List suspicious/held attendance punch events awaiting HR review' })
+  getFlaggedEvents(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId?: string,
+  ) {
+    return this.attendanceService.getFlaggedAttendanceEvents(user, companyId);
+  }
+
+  @Put('events/:id/review')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Approve or reject a suspicious/held attendance event' })
+  reviewFlaggedEvent(
+    @Param('id') id: string,
+    @Body() dto: ReviewAttendanceEventDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.attendanceService.reviewFlaggedEvent(id, dto, user);
   }
 
   @Post('event')

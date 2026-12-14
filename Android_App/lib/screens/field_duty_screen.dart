@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import '../services/api_service.dart';
+import 'package:dio/dio.dart';
+import '../services/device_security_service.dart';
 import '../services/location_service.dart';
 import '../widgets/face_capture_dialog.dart';
 
@@ -76,42 +77,56 @@ class _FieldDutyScreenState extends State<FieldDutyScreen> with SingleTickerProv
     try {
       final now = DateTime.now();
       final timeStr = "${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}";
-      setState(() {
-        _isPunchedIn = !_isPunchedIn;
-        _lastPunchTime = timeStr;
-      });
+      final nextEventType = willCheckIn ? 'CHECK_IN' : 'CHECK_OUT';
 
-      String? punchNonce;
-      try {
-        final challengeRes = await ApiService().dio.get('/attendance/challenge');
-        punchNonce = challengeRes.data?['nonce']?.toString();
-      } catch (_) {}
+      final res = await DeviceSecurityService().submitSignedAttendanceEvent(
+        eventType: nextEventType,
+        latitude: locResult.position!.latitude,
+        longitude: locResult.position!.longitude,
+        accuracyMeters: locResult.position!.accuracy,
+        isMocked: locResult.position!.isMocked,
+        remarks: facePhotoUrl != null ? 'Field Duty Face ID Verified Punch' : 'Field Duty Mobile Location-Based Punch',
+        photoUrl: facePhotoUrl,
+      );
 
-      // Submit event to API
-      await ApiService().dio.post('/attendance/event', data: {
-        'eventType': _isPunchedIn ? 'CHECK_IN' : 'CHECK_OUT',
-        'latitude': locResult.position!.latitude,
-        'longitude': locResult.position!.longitude,
-        'accuracyMeters': locResult.position!.accuracy,
-        'isMocked': locResult.position!.isMocked,
-        if (punchNonce != null) 'punchNonce': punchNonce,
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-        'remarks': facePhotoUrl != null ? 'Field Duty Face ID Verified Punch' : 'Field Duty Mobile Location-Based Punch',
-        'photoUrl': facePhotoUrl,
-      });
+      final raw = res.data;
+      final Map<String, dynamic> data = (raw is Map<String, dynamic>)
+          ? (raw['data'] is Map<String, dynamic> ? raw['data'] as Map<String, dynamic> : raw)
+          : {};
+      final bool heldForReview = data['heldForReview'] == true ||
+          data['validationStatus']?.toString() == 'SUSPICIOUS';
 
       if (mounted) {
+        setState(() {
+          if (!heldForReview) {
+            _isPunchedIn = willCheckIn;
+          }
+          _lastPunchTime = timeStr;
+        });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(_isPunchedIn ? 'Checked IN with Face ID at $timeStr' : 'Checked OUT at $timeStr'),
-            backgroundColor: _isPunchedIn ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
+            content: Text(
+              heldForReview
+                  ? (data['message']?.toString() ?? 'Punch held for HR review')
+                  : (willCheckIn ? 'Checked IN with Face ID at $timeStr' : 'Checked OUT at $timeStr'),
+            ),
+            backgroundColor: heldForReview
+                ? const Color(0xFFD97706)
+                : (willCheckIn ? const Color(0xFF16A34A) : const Color(0xFFDC2626)),
           ),
         );
       }
-    } catch (_) {
+    } on DioException catch (e) {
+      final msg = e.response?.data?['message']?.toString() ?? 'Punch verification failed';
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Punch recorded offline with GPS coordinates')),
+          SnackBar(content: Text(msg), backgroundColor: const Color(0xFFDC2626)),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Punch failed: $e'), backgroundColor: const Color(0xFFDC2626)),
         );
       }
     }

@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { api } from '@/lib/api';
+import { api, API_BASE_URL } from '@/lib/api';
 import {
   CalendarDays,
   ChevronLeft,
@@ -204,7 +204,7 @@ export default function CalendarPage() {
                       </span>
                     </div>
                     <a
-                      href={`http://localhost:4000/api/payroll/payslips/${p.id}/pdf`}
+                      href={`${API_BASE_URL}/payroll/payslips/${p.id}/pdf`}
                       target="_blank"
                       rel="noreferrer"
                       className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 transition shadow-sm"

@@ -406,6 +406,7 @@ export class AuthService {
       roles,
       permissions: Array.from(permissions),
       isSuperAdmin: storedToken.user.isSuperAdmin,
+      sid: crypto.randomUUID(),
     };
 
     const accessToken = this.jwtService.sign(payload);
@@ -504,7 +505,8 @@ export class AuthService {
   }
 
   private async generateTokens(payload: any) {
-    const accessToken = this.jwtService.sign(payload);
+    const tokenPayload = payload.sid ? payload : { ...payload, sid: crypto.randomUUID() };
+    const accessToken = this.jwtService.sign(tokenPayload);
 
     const rawRefreshToken = crypto.randomBytes(40).toString('hex');
     const tokenHash = crypto.createHash('sha256').update(rawRefreshToken).digest('hex');

@@ -14,6 +14,7 @@ export interface JwtPayload {
   roles: string[];
   permissions: string[];
   isSuperAdmin: boolean;
+  sid?: string;
 }
 
 @Injectable()
@@ -75,6 +76,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       permissions: Array.from(permissions),
       employeeId: user.employee?.id || null,
       officeLocationId: user.employee?.officeLocationId || null,
+      sessionId: payload.sid || null,
     };
   }
 }

@@ -37,7 +37,7 @@ COPY --from=base /app/apps/api/package*.json ./apps/api/
 COPY --from=base /app/package*.json ./
 
 # Ensure uploads directories exist
-RUN mkdir -p /app/uploads/attendance /app/uploads/avatars
+RUN mkdir -p /app/uploads/attendance /app/uploads/avatars /app/uploads/faces
 
 EXPOSE 4000
 

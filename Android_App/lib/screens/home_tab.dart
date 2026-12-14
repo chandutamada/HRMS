@@ -6,6 +6,7 @@ import 'package:battery_plus/battery_plus.dart';
 import 'package:geolocator/geolocator.dart';
 import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
+import '../services/device_security_service.dart';
 import '../services/location_service.dart';
 import '../services/tracking_service.dart';
 import '../widgets/app_drawer.dart';
@@ -331,26 +332,15 @@ class _HomeTabState extends State<HomeTab> {
     } catch (_) {}
 
     try {
-      String? punchNonce;
-      try {
-        final challengeRes = await ApiService().dio.get('/attendance/challenge');
-        punchNonce = challengeRes.data?['nonce']?.toString();
-      } catch (_) {}
-
-      final response = await ApiService().dio.post(
-        '/attendance/event',
-        data: {
-          'eventType': eventType,
-          'latitude': locResult.position!.latitude,
-          'longitude': locResult.position!.longitude,
-          'accuracyMeters': locResult.position!.accuracy,
-          'isMocked': locResult.position!.isMocked,
-          'batteryPercentage': batteryLevel,
-          if (punchNonce != null) 'punchNonce': punchNonce,
-          'timestamp': DateTime.now().millisecondsSinceEpoch,
-          'remarks': facePhotoUrl != null ? 'Face ID Verified Punch-In' : 'Mobile Quick Action Punch',
-          'photoUrl': facePhotoUrl,
-        },
+      final response = await DeviceSecurityService().submitSignedAttendanceEvent(
+        eventType: eventType,
+        latitude: locResult.position!.latitude,
+        longitude: locResult.position!.longitude,
+        accuracyMeters: locResult.position!.accuracy,
+        isMocked: locResult.position!.isMocked,
+        batteryPercentage: batteryLevel,
+        remarks: facePhotoUrl != null ? 'Face ID Verified Punch-In' : 'Mobile Quick Action Punch',
+        photoUrl: facePhotoUrl,
       );
 
       final rawData = response.data;
@@ -359,19 +349,21 @@ class _HomeTabState extends State<HomeTab> {
           : {};
       await _fetchHomeData();
 
-      // Field employee live tracking is triggered strictly from Punch-In till Punch-Out
-      // Office employee geofence boundary monitor is activated from Punch-In (tracks if they step outside)
-      final empType = (result['employmentType'] ?? (isField ? 'FIELD' : 'OFFICE')).toString().toUpperCase();
-      if (eventType == 'CHECK_IN') {
-        if (empType == 'FIELD') {
-          TrackingService().startTracking(workType: 'FIELD', employmentType: 'FIELD');
-        } else {
-          final office = _todayStatus?['office'] as Map<String, dynamic>? ?? widget.userData['employee']?['officeLocation'] as Map<String, dynamic>?;
-          TrackingService().startOfficeGeofenceMonitor(office);
+      final bool heldForReview = result['heldForReview'] == true ||
+          result['validationStatus']?.toString() == 'SUSPICIOUS';
+      if (!heldForReview) {
+        final empType = (result['employmentType'] ?? (isField ? 'FIELD' : 'OFFICE')).toString().toUpperCase();
+        if (eventType == 'CHECK_IN') {
+          if (empType == 'FIELD') {
+            TrackingService().startTracking(workType: 'FIELD', employmentType: 'FIELD');
+          } else {
+            final office = _todayStatus?['office'] as Map<String, dynamic>? ?? widget.userData['employee']?['officeLocation'] as Map<String, dynamic>?;
+            TrackingService().startOfficeGeofenceMonitor(office);
+          }
+        } else if (eventType == 'CHECK_OUT') {
+          TrackingService().stopOfficeGeofenceMonitor();
+          TrackingService().stopTracking();
         }
-      } else if (eventType == 'CHECK_OUT') {
-        TrackingService().stopOfficeGeofenceMonitor();
-        TrackingService().stopTracking();
       }
 
       if (mounted) {
@@ -414,16 +406,20 @@ class _HomeTabState extends State<HomeTab> {
     int? batteryLevel,
   ) {
     final bool isCheckIn = eventType == 'CHECK_IN';
+    final bool heldForReview = result['heldForReview'] == true ||
+        result['validationStatus']?.toString() == 'SUSPICIOUS';
     final bool isFlexible =
         result['timingStatus']?.toString().toUpperCase() == 'FLEXIBLE' ||
         result['employmentType']?.toString().toUpperCase() == 'FIELD';
     final bool isLate = !isFlexible && result['isLate'] == true;
     final String timeStr = result['time']?.toString() ?? DateFormat('hh:mm a').format(DateTime.now());
     final String officeName = result['officeName']?.toString() ?? 'Office Geofence';
-    final String timingMsg = result['timingMessage']?.toString() ??
-        (isFlexible
-            ? 'Flexible Field Hours: No fixed shift timing applied.'
-            : (isLate ? 'Punched in after grace period.' : 'Punched in on time within office hours (09:00 AM - 05:30 PM).'));
+    final String timingMsg = heldForReview
+        ? (result['message']?.toString() ?? 'Punch held for HR verification.')
+        : (result['timingMessage']?.toString() ??
+            (isFlexible
+                ? 'Flexible Field Hours: No fixed shift timing applied.'
+                : (isLate ? 'Punched in after grace period.' : 'Punched in on time within office hours (09:00 AM - 05:30 PM).')));
     final String totalWorkStr = result['totalWorkingHoursFormatted']?.toString() ??
         (result['totalWorkMinutes'] != null
             ? '${(result['totalWorkMinutes'] as int) ~/ 60} hrs ${(result['totalWorkMinutes'] as int) % 60} mins'
@@ -461,7 +457,9 @@ class _HomeTabState extends State<HomeTab> {
 
             // Dialog Title & Event Tag
             Text(
-              isCheckIn ? 'Punch In Confirmed' : 'Punch Out Completed',
+              heldForReview
+                  ? 'Punch Held for HR Review'
+                  : (isCheckIn ? 'Punch In Confirmed' : 'Punch Out Completed'),
               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
             ),
             const SizedBox(height: 6),

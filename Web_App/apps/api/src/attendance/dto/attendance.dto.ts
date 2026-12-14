@@ -7,10 +7,54 @@ import {
   IsEnum,
   IsBoolean,
   IsDateString,
+  IsIn,
+  MaxLength,
   Min,
   Max,
 } from 'class-validator';
 import { AttendanceEventType, AttendanceStatus, CorrectionStatus } from '@prisma/client';
+
+export class RegisterDeviceDto {
+  @ApiProperty({ example: 'android-keystore-9a8b7c6d', description: 'Stable unique device identifier' })
+  @IsNotEmpty()
+  @IsString()
+  @MaxLength(128)
+  deviceId: string;
+
+  @ApiProperty({ description: 'PEM-encoded ECDSA P-256 public key generated inside device keystore' })
+  @IsNotEmpty()
+  @IsString()
+  @MaxLength(4096)
+  publicKeyPem: string;
+
+  @ApiProperty({ required: false, example: 'Pixel 8 Pro' })
+  @IsOptional()
+  @IsString()
+  deviceModel?: string;
+
+  @ApiProperty({ required: false, example: 'Android 14' })
+  @IsOptional()
+  @IsString()
+  osVersion?: string;
+
+  @ApiProperty({ required: false, description: 'Optional Google Play Integrity token for device/app attestation' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(8192)
+  integrityToken?: string;
+}
+
+export class ReviewAttendanceEventDto {
+  @ApiProperty({ enum: ['APPROVE', 'REJECT'] })
+  @IsNotEmpty()
+  @IsIn(['APPROVE', 'REJECT'])
+  decision: 'APPROVE' | 'REJECT';
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  reviewRemarks?: string;
+}
 
 export class RecordAttendanceEventDto {
   @ApiProperty({ enum: AttendanceEventType, example: AttendanceEventType.CHECK_IN })
@@ -76,6 +120,24 @@ export class RecordAttendanceEventDto {
   @IsOptional()
   @IsNumber()
   timestamp?: number;
+
+  @ApiProperty({ required: false, description: 'Registered trusted device identifier' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  deviceId?: string;
+
+  @ApiProperty({ required: false, description: 'Base64 ECDSA-SHA256 signature over canonical punch payload' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1024)
+  deviceSignature?: string;
+
+  @ApiProperty({ required: false, description: 'Optional Google Play Integrity token for app attestation' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(8192)
+  integrityToken?: string;
 }
 
 export class RequestCorrectionDto {

@@ -3,17 +3,20 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  InternalServerErrorException,
   Optional,
-  Inject,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { GoogleAuth } from 'google-auth-library';
 import { PrismaService } from '../prisma/prisma.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import {
   RecordAttendanceEventDto,
+  RegisterDeviceDto,
+  ReviewAttendanceEventDto,
   RequestCorrectionDto,
   ReviewCorrectionDto,
   ManualAttendanceOverrideDto,
@@ -27,6 +30,7 @@ import {
   decodeBase64Image,
   validateImageBuffer,
 } from '../common/utils/image-validation.util';
+import { FaceRecognitionService } from '../common/services/face-recognition.service';
 import {
   AttendanceStatus,
   AttendanceEventType,
@@ -41,56 +45,365 @@ export class AttendanceService {
   private static readonly MAX_TIMESTAMP_DRIFT_MS = 5 * 60 * 1000;
   private static readonly MAX_VELOCITY_LOOKBACK_MS = 60 * 60 * 1000;
   private static readonly MAX_PLAUSIBLE_SPEED_KMH = 250;
-  private readonly punchChallenges = new Map<string, { userId: string; expiresAt: number }>();
+  private static readonly LIVE_LOCATION_FRESHNESS_MS = 30 * 60 * 1000;
+  private static readonly LIVE_LOCATION_MAX_DRIFT_METERS = 500;
+  private readonly punchChallenges = new Map<
+    string,
+    { userId: string; sessionId: string | null; deviceId: string | null; expiresAt: number }
+  >();
 
   constructor(
     private prisma: PrismaService,
     @Optional() private trackingGateway?: TrackingGateway,
+    @Optional() private faceRecognition?: FaceRecognitionService,
   ) {}
 
+  static buildPunchSignaturePayload(params: {
+    nonce: string;
+    eventType: string;
+    latitude: number;
+    longitude: number;
+    timestamp: number;
+    selfieSha256?: string;
+  }): string {
+    const latStr = Number(params.latitude).toFixed(6);
+    const lonStr = Number(params.longitude).toFixed(6);
+    return `${params.nonce}|${params.eventType}|${latStr}|${lonStr}|${params.timestamp}|${params.selfieSha256 || ''}`;
+  }
+
   /**
-   * Issue a short-lived single-use challenge nonce for attendance punch replay protection
+   * Optional Google Play Integrity API attestation check.
+   * Enforced when REQUIRE_PLAY_INTEGRITY === 'true'.
    */
-  issuePunchChallenge(user: AuthenticatedUser) {
-    const nowMs = Date.now();
-    for (const [k, entry] of this.punchChallenges.entries()) {
-      if (entry.expiresAt <= nowMs) {
-        this.punchChallenges.delete(k);
-      }
+  private async verifyPlayIntegrity(
+    integrityToken?: string,
+    expectedBinding?: string,
+  ): Promise<void> {
+    if (process.env.REQUIRE_PLAY_INTEGRITY !== 'true') {
+      return;
     }
-    const nonce = crypto.randomBytes(24).toString('base64url');
-    this.punchChallenges.set(nonce, {
-      userId: user.id,
-      expiresAt: nowMs + AttendanceService.PUNCH_CHALLENGE_TTL_MS,
+
+    const token = integrityToken?.trim();
+    if (!token) {
+      throw new ForbiddenException(
+        'App attestation rejected: Google Play Integrity token is required.',
+      );
+    }
+
+    const packageName = process.env.ANDROID_PACKAGE_NAME?.trim() || 'com.hrms.mobile.mobile';
+    try {
+      const auth = new GoogleAuth({
+        scopes: ['https://www.googleapis.com/auth/playintegrity'],
+      });
+      const client = await auth.getClient();
+      const accessTokenRes = await client.getAccessToken();
+      const accessToken =
+        typeof accessTokenRes === 'string' ? accessTokenRes : accessTokenRes?.token;
+      if (!accessToken) {
+        throw new Error('Failed to acquire Google Play Integrity access token');
+      }
+
+      const resp = await fetch(
+        `https://playintegrity.googleapis.com/v1/${encodeURIComponent(packageName)}:decodeIntegrityToken`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ integrity_token: token }),
+        },
+      );
+      if (!resp.ok) {
+        throw new Error(`Play Integrity HTTP ${resp.status}`);
+      }
+
+      const body: any = await resp.json();
+      const payload = body?.tokenPayloadExternal;
+      const appVerdict = payload?.appIntegrity?.appRecognitionVerdict;
+      const deviceVerdicts: string[] = payload?.deviceIntegrity?.deviceRecognitionVerdict || [];
+      const pkg = payload?.requestDetails?.requestPackageName;
+      const reqNonce = payload?.requestDetails?.nonce;
+
+      if (pkg !== packageName || appVerdict !== 'PLAY_RECOGNIZED') {
+        throw new ForbiddenException(
+          'App attestation failed: Request did not originate from an official Play-recognized build.',
+        );
+      }
+      if (
+        !deviceVerdicts.includes('MEETS_DEVICE_INTEGRITY') &&
+        !deviceVerdicts.includes('MEETS_STRONG_INTEGRITY')
+      ) {
+        throw new ForbiddenException(
+          'App attestation failed: Device failed Play Integrity checks.',
+        );
+      }
+      if (expectedBinding && reqNonce && reqNonce !== expectedBinding) {
+        throw new ForbiddenException(
+          'App attestation failed: Integrity token nonce mismatch.',
+        );
+      }
+    } catch (err) {
+      if (err instanceof ForbiddenException) throw err;
+      throw new ForbiddenException(
+        'App attestation verification failed or Play Integrity credentials are misconfigured.',
+      );
+    }
+  }
+
+  /**
+   * Bind a device's hardware-backed public key to the authenticated user (Trust-On-First-Use).
+   * Once bound, a different device cannot overwrite the binding without an HR reset.
+   */
+  async registerTrustedDevice(dto: RegisterDeviceDto, user: AuthenticatedUser) {
+    const deviceId = dto.deviceId.trim();
+    const publicKeyPem = dto.publicKeyPem.trim();
+
+    await this.verifyPlayIntegrity(dto.integrityToken, deviceId);
+
+    try {
+      const keyObj = crypto.createPublicKey(publicKeyPem);
+      if (!['ec', 'rsa', 'ed25519'].includes(keyObj.asymmetricKeyType || '')) {
+        throw new Error('Unsupported key type');
+      }
+    } catch {
+      throw new BadRequestException('Invalid device public key PEM.');
+    }
+
+    const activeDevices = await this.prisma.trustedDevice.findMany({
+      where: { userId: user.id, isActive: true },
     });
+
+    const conflicting = activeDevices.find(
+      (d) => d.deviceId !== deviceId || d.publicKeyPem.trim() !== publicKeyPem,
+    );
+    if (conflicting) {
+      throw new ForbiddenException(
+        'This account is already bound to another mobile device. Contact HR to reset your device binding.',
+      );
+    }
+
+    const existingSame = activeDevices.find((d) => d.deviceId === deviceId);
+    if (existingSame) {
+      await this.prisma.trustedDevice.update({
+        where: { id: existingSame.id },
+        data: {
+          deviceModel: dto.deviceModel || existingSame.deviceModel,
+          osVersion: dto.osVersion || existingSame.osVersion,
+          lastUsedAt: new Date(),
+        },
+      });
+      return { bound: true, deviceId, existing: true };
+    }
+
+    await this.prisma.trustedDevice.create({
+      data: {
+        userId: user.id,
+        deviceId,
+        publicKeyPem,
+        deviceModel: dto.deviceModel,
+        osVersion: dto.osVersion,
+        isActive: true,
+        lastUsedAt: new Date(),
+      },
+    });
+
+    return { bound: true, deviceId, existing: false };
+  }
+
+  /**
+   * Issue a short-lived single-use challenge nonce bound to user, active session, and device.
+   * Persisted in MySQL so multi-worker PM2 cluster deployments validate nonces consistently.
+   */
+  async issuePunchChallenge(user: AuthenticatedUser, deviceId?: string) {
+    const cleanDeviceId = deviceId?.trim() || null;
+    if (process.env.REQUIRE_DEVICE_SIGNATURE !== 'false' && !cleanDeviceId) {
+      throw new BadRequestException('deviceId is required to issue a punch challenge.');
+    }
+
+    const nowMs = Date.now();
+    const expiresAtDate = new Date(nowMs + AttendanceService.PUNCH_CHALLENGE_TTL_MS);
+    const nonce = crypto.randomBytes(24).toString('base64url');
+
+    if (this.prisma.punchChallenge?.create) {
+      await this.prisma.punchChallenge
+        .deleteMany?.({
+          where: { expiresAt: { lte: new Date(nowMs) } },
+        })
+        .catch(() => undefined);
+
+      await this.prisma.punchChallenge.create({
+        data: {
+          nonce,
+          userId: user.id,
+          sessionId: user.sessionId || null,
+          deviceId: cleanDeviceId,
+          expiresAt: expiresAtDate,
+        },
+      });
+    } else {
+      for (const [k, entry] of this.punchChallenges.entries()) {
+        if (entry.expiresAt <= nowMs) {
+          this.punchChallenges.delete(k);
+        }
+      }
+      this.punchChallenges.set(nonce, {
+        userId: user.id,
+        sessionId: user.sessionId || null,
+        deviceId: cleanDeviceId,
+        expiresAt: expiresAtDate.getTime(),
+      });
+    }
+
     return {
       nonce,
+      deviceId: cleanDeviceId,
       expiresInSeconds: Math.floor(AttendanceService.PUNCH_CHALLENGE_TTL_MS / 1000),
       serverTime: new Date(nowMs).toISOString(),
     };
   }
 
-  private verifyPunchNonce(userId: string, punchNonce?: string): boolean {
+  private async verifyPunchNonce(
+    user: AuthenticatedUser,
+    punchNonce?: string,
+    deviceId?: string,
+  ): Promise<boolean> {
+    const requireNonce = process.env.REQUIRE_PUNCH_NONCE !== 'false';
     if (!punchNonce) {
-      if (process.env.REQUIRE_PUNCH_NONCE === 'true') {
+      if (requireNonce) {
         throw new BadRequestException('Punch rejected: Missing punch challenge nonce.');
       }
       return false;
     }
 
-    const entry = this.punchChallenges.get(punchNonce);
-    if (!entry) {
-      throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
-    }
-    this.punchChallenges.delete(punchNonce);
+    let entry: {
+      userId: string;
+      sessionId: string | null;
+      deviceId: string | null;
+      expiresAtMs: number;
+    } | null = null;
 
-    if (entry.userId !== userId) {
+    if (this.prisma.punchChallenge?.findUnique) {
+      const dbEntry = await this.prisma.punchChallenge.findUnique({
+        where: { nonce: punchNonce },
+      });
+      if (!dbEntry || dbEntry.usedAt) {
+        throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
+      }
+      const consumed = await this.prisma.punchChallenge.updateMany({
+        where: { id: dbEntry.id, usedAt: null },
+        data: { usedAt: new Date() },
+      });
+      if (consumed.count !== 1) {
+        throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
+      }
+      entry = {
+        userId: dbEntry.userId,
+        sessionId: dbEntry.sessionId,
+        deviceId: dbEntry.deviceId,
+        expiresAtMs: new Date(dbEntry.expiresAt).getTime(),
+      };
+    } else {
+      const memEntry = this.punchChallenges.get(punchNonce);
+      if (!memEntry) {
+        throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
+      }
+      this.punchChallenges.delete(punchNonce);
+      entry = {
+        userId: memEntry.userId,
+        sessionId: memEntry.sessionId,
+        deviceId: memEntry.deviceId,
+        expiresAtMs: memEntry.expiresAt,
+      };
+    }
+
+    if (entry.userId !== user.id) {
       throw new BadRequestException('Punch rejected: Punch nonce does not belong to this user.');
     }
-    if (entry.expiresAt < Date.now()) {
+    if ((entry.sessionId || user.sessionId) && entry.sessionId !== (user.sessionId || null)) {
+      throw new BadRequestException(
+        'Punch rejected: Punch nonce does not belong to the active session.',
+      );
+    }
+    const cleanDeviceId = deviceId?.trim() || null;
+    if (entry.deviceId && entry.deviceId !== cleanDeviceId) {
+      throw new BadRequestException('Punch rejected: Punch nonce does not belong to this device.');
+    }
+    if (entry.expiresAtMs < Date.now()) {
       throw new BadRequestException('Punch rejected: Punch challenge expired. Please try again.');
     }
     return true;
+  }
+
+  private async verifyDeviceSignature(
+    userId: string,
+    dto: RecordAttendanceEventDto,
+    selfieBuffer: Buffer | null,
+    now: Date,
+  ): Promise<string | null> {
+    const requireDeviceSig = process.env.REQUIRE_DEVICE_SIGNATURE !== 'false';
+    if (!requireDeviceSig && !dto.deviceSignature) {
+      return dto.deviceId?.trim() || null;
+    }
+
+    const deviceId = dto.deviceId?.trim();
+    const signatureB64 = dto.deviceSignature?.trim();
+    if (!deviceId || !signatureB64) {
+      throw new BadRequestException(
+        'Punch rejected: Bound device ID and cryptographic signature are required.',
+      );
+    }
+    if (!dto.punchNonce || dto.timestamp === undefined) {
+      throw new BadRequestException(
+        'Punch rejected: Signed punch requires challenge nonce and client timestamp.',
+      );
+    }
+
+    const trustedDevice = await this.prisma.trustedDevice?.findFirst?.({
+      where: { userId, deviceId, isActive: true },
+    });
+    if (!trustedDevice) {
+      throw new ForbiddenException(
+        'Punch rejected: Device is not bound to your account or has been revoked. Sign in on the official mobile app or ask HR to reset your device binding.',
+      );
+    }
+
+    const selfieSha256 = selfieBuffer
+      ? crypto.createHash('sha256').update(selfieBuffer).digest('hex')
+      : '';
+    const canonicalPayload = AttendanceService.buildPunchSignaturePayload({
+      nonce: dto.punchNonce,
+      eventType: dto.eventType,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      timestamp: Number(dto.timestamp),
+      selfieSha256,
+    });
+
+    let verified = false;
+    try {
+      verified = crypto.verify(
+        'sha256',
+        Buffer.from(canonicalPayload, 'utf8'),
+        trustedDevice.publicKeyPem,
+        Buffer.from(signatureB64, 'base64'),
+      );
+    } catch {
+      verified = false;
+    }
+
+    if (!verified) {
+      throw new ForbiddenException('Punch rejected: Invalid device cryptographic signature.');
+    }
+
+    await this.prisma.trustedDevice
+      ?.update?.({
+        where: { id: trustedDevice.id },
+        data: { lastUsedAt: now },
+      })
+      .catch(() => undefined);
+
+    return trustedDevice.deviceId;
   }
 
   private normalizeIp(ip?: string): string | null {
@@ -100,13 +413,14 @@ export class AttendanceService {
     return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
   }
 
-  private async checkImpossibleVelocity(
+  private async assessLocationCorroboration(
     userId: string,
     employeeId: string,
     lat: number,
     lon: number,
     now: Date,
-  ): Promise<void> {
+    isOfficeEmployee: boolean,
+  ): Promise<{ corroborated: boolean; reason?: string }> {
     const candidates: Array<{ lat: number; lon: number; at: Date }> = [];
 
     const lastLive = await this.prisma.liveLocation?.findUnique?.({
@@ -146,6 +460,30 @@ export class AttendanceService {
         }
       }
     }
+
+    if (isOfficeEmployee) {
+      if (!lastLive?.updatedAt) {
+        return { corroborated: false, reason: '[NoCorroboratingLiveLocation]' };
+      }
+      const liveAgeMs = now.getTime() - new Date(lastLive.updatedAt).getTime();
+      if (liveAgeMs < 0 || liveAgeMs > AttendanceService.LIVE_LOCATION_FRESHNESS_MS) {
+        return { corroborated: false, reason: '[StaleLiveLocation]' };
+      }
+      const liveDriftMeters = calculateHaversineDistance(
+        Number(lastLive.latitude),
+        Number(lastLive.longitude),
+        lat,
+        lon,
+      );
+      if (liveDriftMeters > AttendanceService.LIVE_LOCATION_MAX_DRIFT_METERS) {
+        return {
+          corroborated: false,
+          reason: `[LiveLocationMismatch:${Math.round(liveDriftMeters)}m]`,
+        };
+      }
+    }
+
+    return { corroborated: true };
   }
 
   private isFieldStaff(employee?: {
@@ -196,6 +534,12 @@ export class AttendanceService {
       throw new BadRequestException('User does not have an associated employee profile');
     }
 
+    const requireNonce = process.env.REQUIRE_PUNCH_NONCE !== 'false';
+    const requireDeviceSig = process.env.REQUIRE_DEVICE_SIGNATURE !== 'false';
+    if ((requireNonce || requireDeviceSig) && dto.timestamp === undefined) {
+      throw new BadRequestException('Punch rejected: Client timestamp is required.');
+    }
+
     if (dto.timestamp !== undefined) {
       const driftMs = Math.abs(Date.now() - Number(dto.timestamp));
       if (!Number.isFinite(driftMs) || driftMs > AttendanceService.MAX_TIMESTAMP_DRIFT_MS) {
@@ -204,7 +548,32 @@ export class AttendanceService {
         );
       }
     }
-    const nonceVerified = this.verifyPunchNonce(user.id, dto.punchNonce);
+
+    if (dto.eventType === AttendanceEventType.CHECK_IN && (!dto.photoUrl || dto.photoUrl.trim() === '')) {
+      throw new BadRequestException('A selfie photo is required for punch-in verification.');
+    }
+
+    let validatedPhoto: { buffer: Buffer; extension: string } | null = null;
+    if (dto.photoUrl && dto.photoUrl.trim() !== '') {
+      const decodedBuffer = decodeBase64Image(dto.photoUrl);
+      validatedPhoto = validateImageBuffer(decodedBuffer, {
+        maxBytes: 10 * 1024 * 1024,
+        minBytes: 2048,
+        minWidth: 100,
+        minHeight: 100,
+        label: 'Attendance selfie',
+      });
+    }
+
+    const now = new Date();
+    const nonceVerified = await this.verifyPunchNonce(user, dto.punchNonce, dto.deviceId);
+    const verifiedDeviceId = await this.verifyDeviceSignature(
+      user.id,
+      dto,
+      validatedPhoto?.buffer ?? null,
+      now,
+    );
+    await this.verifyPlayIntegrity(dto.integrityToken, dto.punchNonce);
 
     const employee = await this.prisma.employee.findUnique({
       where: { id: user.employeeId },
@@ -275,6 +644,7 @@ export class AttendanceService {
     // 2. Assess Validation Status & Anti-Spoofing Guards
     let validationStatus: GeofenceValidationStatus = GeofenceValidationStatus.VALID;
     const suspicionNotes: string[] = [];
+    let holdForReview = false;
 
     // Differentiate between OFFICE and FIELD employees:
     // Field / GPS employees have workLocationType === 'OFF_SITE' or employmentType === 'FIELD'.
@@ -303,7 +673,6 @@ export class AttendanceService {
       validationStatus = GeofenceValidationStatus.VALID;
     }
 
-    const now = new Date();
     const normalizedClientIp = this.normalizeIp(clientIp);
     const allowedIpsRaw = process.env.OFFICE_ALLOWED_IPS?.trim();
     if (isOfficeEmployee && allowedIpsRaw) {
@@ -321,28 +690,52 @@ export class AttendanceService {
       }
     }
 
-    await this.checkImpossibleVelocity(
+    const locationCheck = await this.assessLocationCorroboration(
       user.id,
       employee.id,
       dto.latitude,
       dto.longitude,
       now,
+      isOfficeEmployee,
     );
-
-    if (dto.eventType === AttendanceEventType.CHECK_IN && (!dto.photoUrl || dto.photoUrl.trim() === '')) {
-      throw new BadRequestException('A selfie photo is required for punch-in verification.');
+    if (!locationCheck.corroborated && locationCheck.reason) {
+      holdForReview = true;
+      suspicionNotes.push(locationCheck.reason);
     }
 
-    let validatedPhoto: { buffer: Buffer; extension: string } | null = null;
-    if (dto.photoUrl && dto.photoUrl.trim() !== '') {
-      const decodedBuffer = decodeBase64Image(dto.photoUrl);
-      validatedPhoto = validateImageBuffer(decodedBuffer, {
-        maxBytes: 10 * 1024 * 1024,
-        minBytes: 2048,
-        minWidth: 100,
-        minHeight: 100,
-        label: 'Attendance selfie',
-      });
+    // 2b. Server-side face recognition against enrolled employee descriptor
+    let faceMatched: boolean | null = null;
+    let faceMatchScore: number | null = null;
+    if (validatedPhoto) {
+      if (!this.faceRecognition) {
+        throw new InternalServerErrorException('Face recognition service is not initialized');
+      }
+      const probe = await this.faceRecognition.extractFaceDescriptor(validatedPhoto.buffer);
+      const enrolledDescriptor = this.faceRecognition.parseStoredDescriptor(
+        (employee as any).faceDescriptor,
+      );
+
+      if (enrolledDescriptor) {
+        const comparison = this.faceRecognition.compareDescriptors(
+          enrolledDescriptor,
+          probe.descriptor,
+        );
+        faceMatchScore = comparison.distance;
+        faceMatched = comparison.matched;
+        if (!comparison.matched) {
+          throw new ForbiddenException(
+            `Punch rejected: Selfie face verification failed (does not match enrolled employee profile; distance=${comparison.distance} > ${comparison.threshold}).`,
+          );
+        }
+      } else {
+        faceMatched = false;
+        holdForReview = true;
+        suspicionNotes.push('[FaceNotEnrolled]');
+      }
+    }
+
+    if (holdForReview) {
+      validationStatus = GeofenceValidationStatus.SUSPICIOUS;
     }
 
     if (!nonceVerified) {
@@ -378,6 +771,10 @@ export class AttendanceService {
       if (openFieldRecord) {
         attendanceRecord = openFieldRecord;
       }
+    }
+
+    if (dto.eventType === AttendanceEventType.CHECK_OUT && !attendanceRecord?.firstCheckIn) {
+      throw new BadRequestException('Cannot punch out before punching in for the day');
     }
 
     if (!attendanceRecord) {
@@ -443,52 +840,58 @@ export class AttendanceService {
         suspiciousDetails,
         deviceModel: dto.deviceModel,
         osVersion: dto.osVersion,
+        deviceId: verifiedDeviceId,
+        ipAddress: normalizedClientIp,
+        faceMatched,
+        faceMatchScore,
         remarks: eventRemarks,
       },
     });
 
-    // 4b. Update real-time live location in database with phone's real GPS fix and battery
-    try {
-      await this.prisma.liveLocation.upsert({
-        where: { userId: user.id },
-        update: {
-          employeeId: employee.id,
-          latitude: dto.latitude,
-          longitude: dto.longitude,
-          accuracy: dto.accuracyMeters,
-          batteryLevel: dto.batteryPercentage != null ? Number(dto.batteryPercentage) : undefined,
-          isWithinGeofence: isWithin,
-          distanceToOfficeMeters: distanceMeters,
-          updatedAt: now,
-        },
-        create: {
-          employeeId: employee.id,
-          userId: user.id,
-          latitude: dto.latitude,
-          longitude: dto.longitude,
-          accuracy: dto.accuracyMeters,
-          batteryLevel: dto.batteryPercentage != null ? Number(dto.batteryPercentage) : undefined,
-          isWithinGeofence: isWithin,
-          distanceToOfficeMeters: distanceMeters,
-          updatedAt: now,
-        },
-      });
-
-      if (this.trackingGateway && employee.companyId) {
-        this.trackingGateway.broadcastLocationUpdate(employee.companyId, {
-          employeeId: employee.id,
-          employeeName: `${employee.firstName} ${employee.lastName}`,
-          employeeCode: employee.employeeCode,
-          latitude: dto.latitude,
-          longitude: dto.longitude,
-          accuracy: dto.accuracyMeters,
-          isWithinGeofence: isWithin,
-          distanceToOfficeMeters: distanceMeters,
-          eventType: dto.eventType,
-          timestamp: now.toISOString(),
+    // 4b. Update real-time live location only when punch is not flagged suspicious
+    if (validationStatus !== GeofenceValidationStatus.SUSPICIOUS) {
+      try {
+        await this.prisma.liveLocation.upsert({
+          where: { userId: user.id },
+          update: {
+            employeeId: employee.id,
+            latitude: dto.latitude,
+            longitude: dto.longitude,
+            accuracy: dto.accuracyMeters,
+            batteryLevel: dto.batteryPercentage != null ? Number(dto.batteryPercentage) : undefined,
+            isWithinGeofence: isWithin,
+            distanceToOfficeMeters: distanceMeters,
+            updatedAt: now,
+          },
+          create: {
+            employeeId: employee.id,
+            userId: user.id,
+            latitude: dto.latitude,
+            longitude: dto.longitude,
+            accuracy: dto.accuracyMeters,
+            batteryLevel: dto.batteryPercentage != null ? Number(dto.batteryPercentage) : undefined,
+            isWithinGeofence: isWithin,
+            distanceToOfficeMeters: distanceMeters,
+            updatedAt: now,
+          },
         });
-      }
-    } catch (_) {}
+
+        if (this.trackingGateway && employee.companyId) {
+          this.trackingGateway.broadcastLocationUpdate(employee.companyId, {
+            employeeId: employee.id,
+            employeeName: `${employee.firstName} ${employee.lastName}`,
+            employeeCode: employee.employeeCode,
+            latitude: dto.latitude,
+            longitude: dto.longitude,
+            accuracy: dto.accuracyMeters,
+            isWithinGeofence: isWithin,
+            distanceToOfficeMeters: distanceMeters,
+            eventType: dto.eventType,
+            timestamp: now.toISOString(),
+          });
+        }
+      } catch (_) {}
+    }
 
     // 5. Handle CHECK_IN
     if (dto.eventType === AttendanceEventType.CHECK_IN) {
@@ -499,6 +902,43 @@ export class AttendanceService {
         hour: '2-digit',
         minute: '2-digit',
       });
+
+      if (holdForReview) {
+        await this.prisma.attendanceRecord.update({
+          where: { id: attendanceRecord.id },
+          data: {
+            remarks: `Punch held for HR review (${suspicionNotes.join(' ')})`,
+          },
+        });
+
+        const heldResult = {
+          success: true,
+          heldForReview: true,
+          eventId: event.id,
+          eventType: dto.eventType,
+          time: istTimeFormatted,
+          officeName: office.name,
+          distanceMeters,
+          radiusMeters: office.radiusMeters,
+          isWithinGeofence: isWithin,
+          validationStatus,
+          reviewReasons: suspicionNotes,
+          faceMatched,
+          faceMatchScore,
+          batteryPercentage: dto.batteryPercentage,
+          status: attendanceRecord.status,
+          message:
+            'Punch captured and held for HR verification. Attendance will be confirmed once HR approves the flagged check.',
+          workLocationType: employee.workLocationType,
+          employmentType: isFieldEmployee ? 'FIELD' : 'OFFICE',
+          isOfficeEmployee,
+        };
+
+        return {
+          ...heldResult,
+          data: heldResult,
+        };
+      }
 
       if (attendanceRecord.firstCheckIn) {
         const prevCheckInTime = attendanceRecord.firstCheckIn.toLocaleTimeString('en-IN', {
@@ -537,49 +977,13 @@ export class AttendanceService {
         };
       }
 
-      let isLate = false;
-      let lateMinutes = 0;
-      let timingStatus: 'FLEXIBLE' | 'LATE' | 'ON_TIME' = 'FLEXIBLE';
-      let timingMessage = `Flexible Field Hours: Punched in at ${istTimeFormatted}. No fixed shift timing applied.`;
-      let geofenceRemark = 'Field check-in recorded (Flexible timing, GPS verified)';
-
-      if (isOfficeEmployee) {
-        // Late Calculation based on shift start (09:00 default) and grace period (30 mins)
-        const istHours = Number(
-          now.toLocaleTimeString('en-US', {
-            timeZone: 'Asia/Kolkata',
-            hour12: false,
-            hour: '2-digit',
-          }),
-        );
-        const istMinutes = Number(
-          now.toLocaleTimeString('en-US', {
-            timeZone: 'Asia/Kolkata',
-            hour12: false,
-            minute: '2-digit',
-          }),
-        );
-        const checkInMinutesOfDay = istHours * 60 + istMinutes;
-
-        // Default shift: 09:00 (540m) + grace 30m = 570m (09:30 AM)
-        const shiftStartMinutes = shift
-          ? parseInt(shift.startTime.split(':')[0]) * 60 + parseInt(shift.startTime.split(':')[1])
-          : 540;
-        const gracePeriod = shift?.gracePeriodMinutes ?? 30;
-        const lateThreshold = shiftStartMinutes + gracePeriod;
-
-        isLate = checkInMinutesOfDay > lateThreshold;
-        lateMinutes = isLate ? checkInMinutesOfDay - shiftStartMinutes : 0;
-        timingStatus = isLate ? 'LATE' : 'ON_TIME';
-
-        timingMessage = isLate
-          ? `Late Arrival: Punched in at ${istTimeFormatted} (${lateMinutes} mins late, Shift begins at ${shiftStartTimeStr})`
-          : `On Time: Punched in at ${istTimeFormatted} within shift hours (${shiftStartTimeStr} - ${shiftEndTimeStr}). Have a productive day!`;
-
-        geofenceRemark = isWithin
-          ? (isLate ? `Late check-in by ${lateMinutes} minutes (Grace: ${gracePeriod}m)` : 'On-time check-in within geofence')
-          : `Check-in recorded outside 50m geofence (${Math.round(distanceMeters)}m from ${office.name})`;
-      }
+      const {
+        isLate,
+        lateMinutes,
+        timingStatus,
+        timingMessage,
+        geofenceRemark,
+      } = this.computeCheckInTiming(now, isFieldEmployee, shift, office.name, isWithin, distanceMeters);
 
       const updatedRecord = await this.prisma.attendanceRecord.update({
         where: { id: attendanceRecord.id },
@@ -645,6 +1049,8 @@ export class AttendanceService {
 
       const eventResult = {
         success: true,
+        heldForReview: false,
+        eventId: event.id,
         eventType: dto.eventType,
         time: istTimeFormatted,
         officeName: office.name,
@@ -652,6 +1058,8 @@ export class AttendanceService {
         radiusMeters: office.radiusMeters,
         isWithinGeofence: isWithin,
         validationStatus,
+        faceMatched,
+        faceMatchScore,
         isLate,
         lateMinutes,
         timingStatus,
@@ -687,13 +1095,38 @@ export class AttendanceService {
         );
       }
 
+      if (holdForReview) {
+        const heldCheckOutResult = {
+          success: true,
+          heldForReview: true,
+          eventId: event.id,
+          eventType: dto.eventType,
+          time: now.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }),
+          officeName: office.name,
+          distanceMeters,
+          radiusMeters: office.radiusMeters,
+          isWithinGeofence: isWithin,
+          validationStatus,
+          reviewReasons: suspicionNotes,
+          batteryPercentage: dto.batteryPercentage,
+          message: 'Check-out captured and held for HR verification.',
+          workLocationType: employee.workLocationType,
+          employmentType: isFieldEmployee ? 'FIELD' : 'OFFICE',
+          isOfficeEmployee,
+        };
+        return {
+          ...heldCheckOutResult,
+          data: heldCheckOutResult,
+        };
+      }
+
       const diffMs = Math.max(0, now.getTime() - attendanceRecord.firstCheckIn.getTime());
       const totalWorkMinutes = Math.floor(diffMs / (1000 * 60));
       const hours = Math.floor(totalWorkMinutes / 60);
       const mins = totalWorkMinutes % 60;
       const totalWorkingHoursFormatted = `${hours} hrs ${mins} mins`;
 
-      const updatedRecord = await this.prisma.attendanceRecord.update({
+      await this.prisma.attendanceRecord.update({
         where: { id: attendanceRecord.id },
         data: {
           lastCheckOut: now,
@@ -704,6 +1137,8 @@ export class AttendanceService {
 
       const checkOutResult = {
         success: true,
+        heldForReview: false,
+        eventId: event.id,
         eventType: dto.eventType,
         time: now.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }),
         officeName: office.name,
@@ -725,6 +1160,233 @@ export class AttendanceService {
         data: checkOutResult,
       };
     }
+  }
+
+  private computeCheckInTiming(
+    now: Date,
+    isFieldEmployee: boolean,
+    shift: { startTime?: string; endTime?: string; gracePeriodMinutes?: number | null } | null | undefined,
+    officeName: string,
+    isWithin: boolean,
+    distanceMeters: number,
+  ) {
+    const shiftStartTimeStr = shift?.startTime || '09:00';
+    const shiftEndTimeStr = shift?.endTime || '17:30';
+    const istTimeFormatted = now.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    if (isFieldEmployee) {
+      return {
+        isLate: false,
+        lateMinutes: 0,
+        timingStatus: 'FLEXIBLE' as const,
+        timingMessage: `Flexible Field Hours: Punched in at ${istTimeFormatted}. No fixed shift timing applied.`,
+        geofenceRemark: 'Field check-in recorded (Flexible timing, GPS verified)',
+      };
+    }
+
+    const istHours = Number(
+      now.toLocaleTimeString('en-US', {
+        timeZone: 'Asia/Kolkata',
+        hour12: false,
+        hour: '2-digit',
+      }),
+    );
+    const istMinutes = Number(
+      now.toLocaleTimeString('en-US', {
+        timeZone: 'Asia/Kolkata',
+        hour12: false,
+        minute: '2-digit',
+      }),
+    );
+    const checkInMinutesOfDay = istHours * 60 + istMinutes;
+
+    const shiftStartMinutes = shift?.startTime
+      ? parseInt(shift.startTime.split(':')[0], 10) * 60 + parseInt(shift.startTime.split(':')[1], 10)
+      : 540;
+    const gracePeriod = shift?.gracePeriodMinutes ?? 30;
+    const lateThreshold = shiftStartMinutes + gracePeriod;
+
+    const isLate = checkInMinutesOfDay > lateThreshold;
+    const lateMinutes = isLate ? checkInMinutesOfDay - shiftStartMinutes : 0;
+    const timingStatus = isLate ? ('LATE' as const) : ('ON_TIME' as const);
+    const timingMessage = isLate
+      ? `Late Arrival: Punched in at ${istTimeFormatted} (${lateMinutes} mins late, Shift begins at ${shiftStartTimeStr})`
+      : `On Time: Punched in at ${istTimeFormatted} within shift hours (${shiftStartTimeStr} - ${shiftEndTimeStr}). Have a productive day!`;
+    const geofenceRemark = isWithin
+      ? isLate
+        ? `Late check-in by ${lateMinutes} minutes (Grace: ${gracePeriod}m)`
+        : 'On-time check-in within geofence'
+      : `Check-in recorded outside 50m geofence (${Math.round(distanceMeters)}m from ${officeName})`;
+
+    return {
+      isLate,
+      lateMinutes,
+      timingStatus,
+      timingMessage,
+      geofenceRemark,
+    };
+  }
+
+  /**
+   * List flagged / suspicious attendance punch events awaiting HR review
+   */
+  async getFlaggedAttendanceEvents(user: AuthenticatedUser, companyIdQuery?: string) {
+    const targetCompanyId =
+      companyIdQuery ||
+      user.activeCompanyId ||
+      (user.isSuperAdmin ? undefined : user.companyId);
+
+    const events = await this.prisma.attendanceEvent.findMany({
+      where: {
+        validationStatus: GeofenceValidationStatus.SUSPICIOUS,
+        reviewedAt: null,
+        ...(targetCompanyId ? { employee: { companyId: targetCompanyId } } : {}),
+      },
+      include: {
+        employee: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            employeeCode: true,
+            workLocationType: true,
+            employmentType: true,
+            facePhotoUrl: true,
+            faceEnrolledAt: true,
+            department: { select: { name: true } },
+            officeLocation: { select: { name: true, radiusMeters: true } },
+          },
+        },
+        officeLocation: {
+          select: { name: true, radiusMeters: true },
+        },
+      },
+      orderBy: { timestamp: 'desc' },
+      take: 100,
+    });
+
+    return events.map((e) => {
+      const hasPhoto = e.remarks?.includes('[FacePhoto: ');
+      const photoUrl = hasPhoto ? e.remarks!.split('[FacePhoto: ')[1].split(']')[0] : null;
+      return {
+        ...e,
+        latitude: Number(e.latitude),
+        longitude: Number(e.longitude),
+        distanceMeters: Number(e.distanceMeters),
+        accuracyMeters: Number(e.accuracyMeters),
+        photoUrl,
+      };
+    });
+  }
+
+  /**
+   * Approve or reject a flagged attendance punch event (HR/Admin)
+   */
+  async reviewFlaggedEvent(
+    eventId: string,
+    dto: ReviewAttendanceEventDto,
+    user: AuthenticatedUser,
+  ) {
+    const event = await this.prisma.attendanceEvent.findUnique({
+      where: { id: eventId },
+      include: {
+        attendanceRecord: true,
+        employee: {
+          include: {
+            shift: true,
+            officeLocation: true,
+          },
+        },
+        officeLocation: true,
+      },
+    });
+
+    if (!event) {
+      throw new NotFoundException('Attendance event not found');
+    }
+
+    if (!user.isSuperAdmin && event.employee.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot review attendance event from another company');
+    }
+
+    const reviewedAt = new Date();
+    const isApprove = dto.decision === 'APPROVE';
+
+    return this.prisma.$transaction(async (tx) => {
+      const updatedEvent = await tx.attendanceEvent.update({
+        where: { id: event.id },
+        data: {
+          validationStatus: isApprove
+            ? GeofenceValidationStatus.VALID
+            : GeofenceValidationStatus.SUSPICIOUS,
+          reviewedById: user.id,
+          reviewedAt,
+          reviewRemarks: dto.reviewRemarks || (isApprove ? 'Approved by HR' : 'Rejected by HR'),
+        },
+      });
+
+      if (isApprove && event.attendanceRecord) {
+        const rec = event.attendanceRecord;
+        const isFieldEmployee = this.isFieldStaff(event.employee as any);
+        const officeName =
+          event.officeLocation?.name || event.employee.officeLocation?.name || 'Office';
+
+        if (event.eventType === AttendanceEventType.CHECK_IN) {
+          const timing = this.computeCheckInTiming(
+            event.timestamp,
+            isFieldEmployee,
+            event.employee.shift,
+            officeName,
+            event.isWithinGeofence,
+            Number(event.distanceMeters),
+          );
+          await tx.attendanceRecord.update({
+            where: { id: rec.id },
+            data: {
+              status: AttendanceStatus.PRESENT,
+              firstCheckIn: rec.firstCheckIn || event.timestamp,
+              isLate: rec.firstCheckIn ? rec.isLate : timing.isLate,
+              lateMinutes: rec.firstCheckIn ? rec.lateMinutes : timing.lateMinutes,
+              remarks: `HR approved flagged punch (${dto.reviewRemarks || 'Verified'}) [${timing.timingMessage}]`,
+            },
+          });
+        } else if (event.eventType === AttendanceEventType.CHECK_OUT && rec.firstCheckIn) {
+          const diffMs = Math.max(0, event.timestamp.getTime() - rec.firstCheckIn.getTime());
+          const totalWorkMinutes = Math.floor(diffMs / (1000 * 60));
+          await tx.attendanceRecord.update({
+            where: { id: rec.id },
+            data: {
+              lastCheckOut: event.timestamp,
+              totalWorkMinutes,
+              remarks: `HR approved flagged check-out (${dto.reviewRemarks || 'Verified'})`,
+            },
+          });
+        }
+      }
+
+      await tx.auditLog.create({
+        data: {
+          companyId: event.employee.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: `ATTENDANCE_EVENT_${dto.decision}`,
+          entityName: 'AttendanceEvent',
+          entityId: event.id,
+          afterJson: JSON.stringify({
+            decision: dto.decision,
+            reviewRemarks: dto.reviewRemarks,
+            reviewedAt: reviewedAt.toISOString(),
+          }),
+          reason: dto.reviewRemarks || `HR ${dto.decision.toLowerCase()} flagged punch`,
+        },
+      });
+
+      return updatedEvent;
+    });
   }
 
   /**

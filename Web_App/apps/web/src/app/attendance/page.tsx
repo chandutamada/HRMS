@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { api } from '@/lib/api';
+import { api, API_BASE_URL, resolveApiUrl } from '@/lib/api';
 import AttendanceEventMapModal from '@/components/maps/AttendanceEventMapModal';
 import {
   Clock,
@@ -25,6 +25,7 @@ export default function AttendancePage() {
   const { user, activeCompany } = useAuth();
   const [records, setRecords] = useState<any[]>([]);
   const [corrections, setCorrections] = useState<any[]>([]);
+  const [flaggedEvents, setFlaggedEvents] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedDate, setSelectedDate] = useState<string>(
     new Date().toISOString().split('T')[0],
@@ -36,6 +37,7 @@ export default function AttendancePage() {
   const [selectedSelfieModal, setSelectedSelfieModal] = useState<any | null>(null);
   const [showManualModal, setShowManualModal] = useState(false);
   const [showCorrectionsModal, setShowCorrectionsModal] = useState(false);
+  const [showFlaggedModal, setShowFlaggedModal] = useState(false);
 
   // Manual Override Form State
   const [manualEmpId, setManualEmpId] = useState('');
@@ -48,13 +50,16 @@ export default function AttendancePage() {
   const fetchAttendance = async () => {
     setIsLoading(true);
     try {
-      const [historyRes, corrRes, empRes] = await Promise.all([
+      const [historyRes, corrRes, flaggedRes, empRes] = await Promise.all([
         api.get<{ items: any[] }>('/attendance/history', {
           companyId: activeCompany?.id,
           startDate: selectedDate,
           endDate: selectedDate,
         }),
         api.get<any[]>('/attendance/corrections/pending'),
+        api.get<any[]>('/attendance/flagged', {
+          companyId: activeCompany?.id,
+        }).catch(() => []),
         api.get<{ items: any[] }>('/employees', {
           companyId: activeCompany?.id,
           limit: 100,
@@ -63,11 +68,26 @@ export default function AttendancePage() {
 
       setRecords(historyRes.items || []);
       setCorrections(corrRes || []);
+      setFlaggedEvents(flaggedRes || []);
       setEmployees(empRes.items || []);
     } catch (err) {
       console.error(err);
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleReviewFlaggedEvent = async (eventId: string, decision: 'APPROVE' | 'REJECT') => {
+    const remarks =
+      prompt(`Enter review remarks to ${decision.toLowerCase()} this flagged punch:`) || '';
+    try {
+      await api.put(`/attendance/events/${eventId}/review`, {
+        decision,
+        reviewRemarks: remarks,
+      });
+      await fetchAttendance();
+    } catch (err: any) {
+      alert(err.message || 'Failed to review flagged punch');
     }
   };
 
@@ -144,7 +164,7 @@ export default function AttendancePage() {
 
   const handleExportCsv = () => {
     window.open(
-      `http://localhost:4000/api/reports/attendance-csv?date=${selectedDate}${
+      `${API_BASE_URL}/reports/attendance-csv?date=${selectedDate}${
         activeCompany?.id ? `&companyId=${activeCompany.id}` : ''
       }`,
       '_blank',
@@ -171,6 +191,17 @@ export default function AttendancePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Flagged Suspicious Punches Quick Action */}
+          {flaggedEvents.length > 0 && (
+            <button
+              onClick={() => setShowFlaggedModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-800 border border-amber-300 hover:bg-amber-100 transition"
+            >
+              <AlertTriangle className="h-4 w-4 text-amber-600" />
+              <span>{flaggedEvents.length} Held for Review</span>
+            </button>
+          )}
+
           {/* Pending Corrections Quick Action */}
           {corrections.length > 0 && (
             <button
@@ -321,24 +352,37 @@ export default function AttendancePage() {
                                 const match = event.remarks.match(/\[FacePhoto:\s*([^\]]+)\]/);
                                 if (match) photo = match[1];
                               }
-                              if (photo && photo.startsWith('/')) {
-                                photo = `http://localhost:4000${photo}`;
+                              if (photo) {
+                                photo = resolveApiUrl(photo);
                               }
                               setSelectedSelfieModal({
                                 employeeName: `${rec.employee?.firstName} ${rec.employee?.lastName}`,
                                 employeeCode: rec.employee?.employeeCode,
-                                photoUrl: photo || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=400&h=400&fit=crop',
+                                photoUrl: photo || '',
                                 timestamp: event?.timestamp || rec.firstCheckIn,
                                 distanceMeters: event?.distanceMeters,
                                 isWithinGeofence: event?.isWithinGeofence,
-                                location: rec.employee?.officeLocation?.name || 'Visakhapatnam HQ',
+                                faceMatched: event?.faceMatched,
+                                faceMatchScore: event?.faceMatchScore,
+                                validationStatus: event?.validationStatus,
+                                location: rec.employee?.officeLocation?.name || 'Office HQ',
                               });
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 transition shadow-xs cursor-pointer"
+                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-bold border transition shadow-xs cursor-pointer ${
+                              event?.validationStatus === 'SUSPICIOUS'
+                                ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                                : 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100'
+                            }`}
                             title="Click to view captured selfie face photo"
                           >
                             <Camera className="h-3 w-3 text-purple-600" />
-                            <span>Face Verified</span>
+                            <span>
+                              {event?.validationStatus === 'SUSPICIOUS'
+                                ? 'Held for Review'
+                                : event?.faceMatched === true
+                                  ? 'Face Matched'
+                                  : 'Selfie Captured'}
+                            </span>
                           </button>
                         ) : rec.firstCheckIn ? (
                           <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-600">
@@ -540,6 +584,70 @@ export default function AttendancePage() {
         </div>
       )}
 
+      {/* Modal: Flagged / Suspicious Punches Review */}
+      {showFlaggedModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-2xl rounded-2xl bg-white p-6 shadow-2xl border border-slate-200">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-bold text-slate-800">Held Punches Awaiting HR Review</h3>
+                <p className="text-xs text-slate-500">
+                  Punches missing corroborating live location or enrolled face reference are held as ABSENT until reviewed.
+                </p>
+              </div>
+              <button
+                onClick={() => setShowFlaggedModal(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <XCircle className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-96 overflow-y-auto space-y-3">
+              {flaggedEvents.map((evt) => (
+                <div
+                  key={evt.id}
+                  className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 space-y-2 text-xs"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-800">
+                      {evt.employee?.firstName} {evt.employee?.lastName} ({evt.employee?.employeeCode}) · {evt.eventType}
+                    </span>
+                    <span className="font-mono text-slate-500">
+                      {new Date(evt.timestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
+                    </span>
+                  </div>
+
+                  <p className="text-amber-900 bg-white p-2.5 rounded-lg border border-amber-100 font-mono text-[11px]">
+                    {evt.suspiciousDetails || 'Flagged for verification'}
+                  </p>
+
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-slate-500">
+                      Distance: {Math.round(evt.distanceMeters || 0)}m · Device: {evt.deviceModel || evt.deviceId || 'Unknown'}
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => handleReviewFlaggedEvent(evt.id, 'REJECT')}
+                        className="rounded-lg bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 border border-rose-200 hover:bg-rose-100 transition"
+                      >
+                        Reject
+                      </button>
+                      <button
+                        onClick={() => handleReviewFlaggedEvent(evt.id, 'APPROVE')}
+                        className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 transition shadow-sm"
+                      >
+                        Approve Attendance
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Map Inspection Modal */}
       <AttendanceEventMapModal
         isOpen={!!mapModalEvent}
@@ -578,8 +686,14 @@ export default function AttendancePage() {
               />
               <div className="absolute inset-0 border-4 border-dashed border-purple-400/40 rounded-full m-6 pointer-events-none" />
               <div className="absolute bottom-2 left-2 right-2 bg-black/70 backdrop-blur-xs px-2.5 py-1.5 rounded-lg flex items-center justify-between text-[10px] text-white font-mono">
-                <span>📍 {selectedSelfieModal.location || 'Visakhapatnam HQ'}</span>
-                <span className="text-emerald-400 font-bold">✓ 99.4% Match</span>
+                <span>📍 {selectedSelfieModal.location || 'Office HQ'}</span>
+                <span className={`font-bold ${selectedSelfieModal.faceMatched ? 'text-emerald-400' : 'text-amber-300'}`}>
+                  {selectedSelfieModal.faceMatched
+                    ? `✓ Matched (dist ${selectedSelfieModal.faceMatchScore ?? '—'})`
+                    : selectedSelfieModal.validationStatus === 'SUSPICIOUS'
+                      ? '⚠ Held for HR Review'
+                      : 'Selfie Checked'}
+                </span>
               </div>
             </div>
 

@@ -60,6 +60,7 @@ async function bootstrap() {
   app.use('/api/attendance', uploadJsonParser, uploadUrlParser);
   app.use('/api/employees/me/avatar', uploadJsonParser, uploadUrlParser);
   app.use('/api/employees/:id/avatar', uploadJsonParser, uploadUrlParser);
+  app.use('/api/employees/:id/face', uploadJsonParser, uploadUrlParser);
   app.use('/api/employees/bulk', uploadJsonParser, uploadUrlParser);
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ limit: '1mb', extended: true }));
@@ -76,6 +77,10 @@ async function bootstrap() {
   const attendanceDir = path.join(uploadsDir, 'attendance');
   if (!fs.existsSync(attendanceDir)) {
     fs.mkdirSync(attendanceDir, { recursive: true });
+  }
+  const facesDir = path.join(uploadsDir, 'faces');
+  if (!fs.existsSync(facesDir)) {
+    fs.mkdirSync(facesDir, { recursive: true });
   }
   const uploadStaticOptions: Parameters<typeof express.static>[1] = {
     setHeaders: (res, filePath) => {

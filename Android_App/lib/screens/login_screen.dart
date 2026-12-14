@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
 import '../services/api_service.dart';
+import '../services/device_security_service.dart';
 import '../widgets/timesync_logo.dart';
 import 'main_navigation_screen.dart';
 
@@ -53,6 +54,7 @@ class _LoginScreenState extends State<LoginScreen> {
           final freshUser = profileRes.data['data'];
           if (freshUser != null) {
             ApiService().saveCachedUser(freshUser);
+            DeviceSecurityService().ensureDeviceRegistered().then((_) {}, onError: (_) {});
           }
         }).catchError((_) {});
         return;
@@ -63,6 +65,7 @@ class _LoginScreenState extends State<LoginScreen> {
       final user = profileRes.data['data'];
       if (user != null) {
         await ApiService().saveCachedUser(user);
+        try { await DeviceSecurityService().ensureDeviceRegistered(); } catch (_) {}
         if (!mounted) return;
         Navigator.of(context).pushReplacement(
           MaterialPageRoute(
@@ -113,6 +116,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
       if (user != null) {
         await ApiService().saveCachedUser(user);
+        try { await DeviceSecurityService().ensureDeviceRegistered(); } catch (_) {}
         if (!mounted) return;
       }
 

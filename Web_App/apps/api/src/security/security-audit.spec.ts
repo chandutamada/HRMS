@@ -13,7 +13,8 @@ import { AuthController } from '../auth/auth.controller';
 import { GoogleLoginDto } from '../auth/dto/auth.dto';
 import { JwtStrategy } from '../auth/jwt.strategy';
 import { AttendanceService } from '../attendance/attendance.service';
-import { AttendanceEventType } from '@prisma/client';
+import { AttendanceEventType, AttendanceStatus, GeofenceValidationStatus } from '@prisma/client';
+import { FaceRecognitionService } from '../common/services/face-recognition.service';
 import { TrackingTraccarController } from '../tracking/tracking-traccar.controller';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { TrackingService } from '../tracking/tracking.service';
@@ -405,9 +406,37 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     ).rejects.toThrow(HttpException);
   });
 
-  // #A1 Attendance anti-spoofing: image validation, GPS velocity jump, single-use nonce, timestamp drift
+  // #A1 Attendance anti-spoofing: image validation, GPS velocity jump, single-use bound nonce, timestamp drift
   it('#A1 rejects 1x1 PNG selfies, arbitrary selfie strings, GPS velocity jumps, and replayed nonces', async () => {
     const office = { id: 'off-1', name: 'HQ', latitude: 17.7291, longitude: 83.3087, radiusMeters: 50 };
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const deviceId = 'android-sec-test-1';
+    const signPunch = (params: {
+      nonce: string;
+      eventType: string;
+      latitude: number;
+      longitude: number;
+      timestamp: number;
+      photoUrl?: string;
+    }) => {
+      let selfieSha256 = '';
+      if (params.photoUrl) {
+        const rawB64 = params.photoUrl.replace(/^data:[^;]+;base64,/, '').trim();
+        selfieSha256 = crypto.createHash('sha256').update(Buffer.from(rawB64, 'base64')).digest('hex');
+      }
+      const payload = AttendanceService.buildPunchSignaturePayload({ ...params, selfieSha256 });
+      return crypto.sign('sha256', Buffer.from(payload, 'utf8'), privateKey).toString('base64');
+    };
+
+    const enrolledDescriptor = new Array(128).fill(0.2);
+    const realFaceSvc = new FaceRecognitionService();
+    const faceMock = {
+      extractFaceDescriptor: jest.fn().mockResolvedValue({ descriptor: enrolledDescriptor, detectionScore: 0.98 }),
+      parseStoredDescriptor: jest.fn((raw: unknown) => realFaceSvc.parseStoredDescriptor(raw)),
+      compareDescriptors: jest.fn((a: number[], b: number[]) => realFaceSvc.compareDescriptors(a, b)),
+    } as unknown as FaceRecognitionService;
+
     const prismaMock: any = {
       employee: {
         findUnique: jest.fn().mockResolvedValue({
@@ -418,13 +447,23 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           employeeCode: 'EMP001',
           workLocationType: 'ON_SITE',
           employmentType: 'OFFICE',
+          faceDescriptor: enrolledDescriptor,
           officeLocation: office,
           shift: { startTime: '09:00', endTime: '17:30', gracePeriodMinutes: 30 },
         }),
       },
+      trustedDevice: {
+        findMany: jest.fn().mockResolvedValue([{ id: 'td-1', userId: 'u-1', deviceId, publicKeyPem, isActive: true }]),
+        findFirst: jest.fn().mockResolvedValue({ id: 'td-1', userId: 'u-1', deviceId, publicKeyPem, isActive: true }),
+        update: jest.fn().mockResolvedValue({ id: 'td-1' }),
+      },
       officeLocation: { findMany: jest.fn().mockResolvedValue([office]) },
       liveLocation: {
-        findUnique: jest.fn().mockResolvedValue(null),
+        findUnique: jest.fn().mockResolvedValue({
+          latitude: office.latitude,
+          longitude: office.longitude,
+          updatedAt: new Date(Date.now() - 60 * 1000),
+        }),
         upsert: jest.fn().mockResolvedValue({ id: 'live-1' }),
       },
       attendanceEvent: {
@@ -435,15 +474,16 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
         findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({
           id: 'att-1',
+          status: AttendanceStatus.ABSENT,
           firstCheckIn: null,
           lastCheckOut: null,
           isLate: false,
           lateMinutes: 0,
         }),
-        update: jest.fn().mockResolvedValue({ id: 'att-1' }),
+        update: jest.fn().mockResolvedValue({ id: 'att-1', status: AttendanceStatus.PRESENT }),
       },
     };
-    const user = {
+    const user: any = {
       id: 'u-1',
       email: 'u1@co.com',
       isSuperAdmin: false,
@@ -451,8 +491,9 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
       employeeId: 'emp-1',
       roles: ['EMPLOYEE'],
       permissions: [],
+      sessionId: 'sess-1',
     };
-    const service = new AttendanceService(prismaMock);
+    const service = new AttendanceService(prismaMock, undefined, faceMock);
 
     // 1) Reject 1x1 PNG
     const tinyPngBuf = Buffer.alloc(64, 0);
@@ -467,6 +508,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           longitude: office.longitude,
           accuracyMeters: 10,
           isMocked: false,
+          timestamp: Date.now(),
           photoUrl: `data:image/png;base64,${tinyPngBuf.toString('base64')}`,
         },
         user,
@@ -482,6 +524,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           longitude: office.longitude,
           accuracyMeters: 10,
           isMocked: false,
+          timestamp: Date.now(),
           photoUrl: 'face_verified',
         },
         user,
@@ -500,6 +543,8 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
       longitude: 77.209,
       updatedAt: new Date(Date.now() - 30 * 1000),
     });
+    const chJump = await service.issuePunchChallenge(user, deviceId);
+    const tsJump = Date.now();
     await expect(
       service.recordAttendanceEvent(
         {
@@ -508,6 +553,17 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           longitude: office.longitude,
           accuracyMeters: 10,
           isMocked: false,
+          punchNonce: chJump.nonce,
+          timestamp: tsJump,
+          deviceId,
+          deviceSignature: signPunch({
+            nonce: chJump.nonce,
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            timestamp: tsJump,
+            photoUrl: validSelfie,
+          }),
           photoUrl: validSelfie,
         },
         user,
@@ -517,8 +573,9 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     // 4) Single-use punch nonce cannot be replayed, and stale timestamps are rejected
     const writeSpy = jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
     try {
-      const challenge = service.issuePunchChallenge(user);
+      const challenge = await service.issuePunchChallenge(user, deviceId);
       expect(challenge.nonce).toBeTruthy();
+      const tsValid = Date.now();
 
       await service.recordAttendanceEvent(
         {
@@ -528,7 +585,16 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           accuracyMeters: 10,
           isMocked: false,
           punchNonce: challenge.nonce,
-          timestamp: Date.now(),
+          timestamp: tsValid,
+          deviceId,
+          deviceSignature: signPunch({
+            nonce: challenge.nonce,
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            timestamp: tsValid,
+            photoUrl: validSelfie,
+          }),
           photoUrl: validSelfie,
         },
         user,
@@ -543,7 +609,16 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
             accuracyMeters: 10,
             isMocked: false,
             punchNonce: challenge.nonce,
-            timestamp: Date.now(),
+            timestamp: tsValid,
+            deviceId,
+            deviceSignature: signPunch({
+              nonce: challenge.nonce,
+              eventType: AttendanceEventType.CHECK_IN,
+              latitude: office.latitude,
+              longitude: office.longitude,
+              timestamp: tsValid,
+              photoUrl: validSelfie,
+            }),
             photoUrl: validSelfie,
           },
           user,
@@ -564,6 +639,379 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           user,
         ),
       ).rejects.toThrow(/timestamp drift/i);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
+  // #A1b Server-side face matching, mandatory bound nonce/signature, and non-fail-open HR review hold
+  it('#A1b rejects face mismatch, enforces mandatory device-bound signature, and holds uncorroborated punches for HR review', async () => {
+    const office = { id: 'off-1', name: 'HQ', latitude: 17.7, longitude: 83.3, radiusMeters: 50 };
+    const devA = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const devB = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const pubA = devA.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const pubB = devB.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    const validPng = Buffer.alloc(2500, 0);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(validPng, 0);
+    validPng.writeUInt32BE(160, 16);
+    validPng.writeUInt32BE(160, 20);
+    const validSelfie = `data:image/png;base64,${validPng.toString('base64')}`;
+    const selfieHash = crypto.createHash('sha256').update(validPng).digest('hex');
+
+    const realFaceSvc = new FaceRecognitionService();
+    const enrolledDesc = new Array(128).fill(0.1);
+    const mismatchDesc = new Array(128).fill(0.8);
+
+    const activeDevices: any[] = [];
+    const challenges: any[] = [];
+    const prismaMock: any = {
+      punchChallenge: {
+        deleteMany: jest.fn(async () => ({ count: 0 })),
+        create: jest.fn(async ({ data }: any) => {
+          const row = { id: `ch-${challenges.length + 1}`, usedAt: null, ...data };
+          challenges.push(row);
+          return row;
+        }),
+        findUnique: jest.fn(async ({ where }: any) =>
+          challenges.find((c) => c.nonce === where.nonce) || null,
+        ),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          const hit = challenges.find((c) => c.id === where.id && c.usedAt === null);
+          if (!hit) return { count: 0 };
+          hit.usedAt = data.usedAt;
+          return { count: 1 };
+        }),
+      },
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-1',
+          companyId: 'comp-1',
+          firstName: 'Test',
+          lastName: 'User',
+          employeeCode: 'T001',
+          workLocationType: 'ON_SITE',
+          employmentType: 'OFFICE',
+          faceDescriptor: enrolledDesc,
+          officeLocation: office,
+          shift: { startTime: '09:00', endTime: '17:30', gracePeriodMinutes: 30 },
+        }),
+      },
+      trustedDevice: {
+        findMany: jest.fn(async () => activeDevices.filter((d) => d.isActive)),
+        findFirst: jest.fn(async ({ where }: any) =>
+          activeDevices.find((d) => d.userId === where.userId && d.deviceId === where.deviceId && d.isActive) || null,
+        ),
+        create: jest.fn(async ({ data }: any) => {
+          const rec = { id: `td-${activeDevices.length + 1}`, ...data };
+          activeDevices.push(rec);
+          return rec;
+        }),
+        update: jest.fn(async ({ where, data }: any) => ({ id: where.id, ...data })),
+      },
+      officeLocation: { findMany: jest.fn().mockResolvedValue([office]) },
+      liveLocation: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({ id: 'live-1' }),
+      },
+      attendanceEvent: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn(async ({ data }: any) => ({ id: 'evt-held-1', ...data })),
+        findUnique: jest.fn(),
+        update: jest.fn(async ({ where, data }: any) => ({ id: where.id, ...data })),
+      },
+      attendanceRecord: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({
+          id: 'att-1',
+          status: AttendanceStatus.ABSENT,
+          firstCheckIn: null,
+          lastCheckOut: null,
+          isLate: false,
+          lateMinutes: 0,
+        }),
+        update: jest.fn(async ({ where, data }: any) => ({ id: where.id, ...data })),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-1' }) },
+      $transaction: jest.fn(async (cb: any) => cb(prismaMock)),
+    };
+
+    const user: any = {
+      id: 'u-1',
+      email: 'u1@co.com',
+      isSuperAdmin: false,
+      companyId: 'comp-1',
+      employeeId: 'emp-1',
+      roles: ['EMPLOYEE'],
+      permissions: [],
+      sessionId: 'sess-A',
+    };
+
+    const faceMock = {
+      extractFaceDescriptor: jest.fn().mockResolvedValue({ descriptor: mismatchDesc, detectionScore: 0.99 }),
+      parseStoredDescriptor: jest.fn((raw: unknown) => realFaceSvc.parseStoredDescriptor(raw)),
+      compareDescriptors: jest.fn((a: number[], b: number[]) => realFaceSvc.compareDescriptors(a, b)),
+    } as unknown as FaceRecognitionService;
+
+    const service = new AttendanceService(prismaMock, undefined, faceMock);
+
+    // 1) Bind device A (TOFU), then reject device B from hijacking the account
+    await expect(
+      service.registerTrustedDevice({ deviceId: 'dev-A', publicKeyPem: pubA }, user),
+    ).resolves.toMatchObject({ bound: true, deviceId: 'dev-A' });
+
+    await expect(
+      service.registerTrustedDevice({ deviceId: 'dev-B', publicKeyPem: pubB }, user),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2) Missing nonce is rejected by default (no opt-in flag needed)
+    await expect(
+      service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          timestamp: Date.now(),
+          photoUrl: validSelfie,
+        },
+        user,
+      ),
+    ).rejects.toThrow(/Missing punch challenge nonce/i);
+
+    // 3) Nonce bound to session A / dev-A cannot be used on session B or dev-B
+    const chSess = await service.issuePunchChallenge(user, 'dev-A');
+    await expect(
+      service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          punchNonce: chSess.nonce,
+          timestamp: Date.now(),
+          deviceId: 'dev-A',
+          photoUrl: validSelfie,
+        },
+        { ...user, sessionId: 'sess-B' },
+      ),
+    ).rejects.toThrow(/active session/i);
+
+    const chDev = await service.issuePunchChallenge(user, 'dev-A');
+    await expect(
+      service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          punchNonce: chDev.nonce,
+          timestamp: Date.now(),
+          deviceId: 'dev-B',
+          photoUrl: validSelfie,
+        },
+        user,
+      ),
+    ).rejects.toThrow(/does not belong to this device/i);
+
+    // 4) Invalid ECDSA signature (signed with wrong private key) is rejected
+    const chSig = await service.issuePunchChallenge(user, 'dev-A');
+    const tsSig = Date.now();
+    const badSig = crypto
+      .sign(
+        'sha256',
+        Buffer.from(
+          AttendanceService.buildPunchSignaturePayload({
+            nonce: chSig.nonce,
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            timestamp: tsSig,
+            selfieSha256: selfieHash,
+          }),
+          'utf8',
+        ),
+        devB.privateKey,
+      )
+      .toString('base64');
+
+    await expect(
+      service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          punchNonce: chSig.nonce,
+          timestamp: tsSig,
+          deviceId: 'dev-A',
+          deviceSignature: badSig,
+          photoUrl: validSelfie,
+        },
+        user,
+      ),
+    ).rejects.toThrow(/Invalid device cryptographic signature/i);
+
+    const writeSpy = jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
+    try {
+      // 5) Valid signature + mismatched face is hard-rejected (403)
+      const chFace = await service.issuePunchChallenge(user, 'dev-A');
+      const tsFace = Date.now();
+      const sigFace = crypto
+        .sign(
+          'sha256',
+          Buffer.from(
+            AttendanceService.buildPunchSignaturePayload({
+              nonce: chFace.nonce,
+              eventType: AttendanceEventType.CHECK_IN,
+              latitude: office.latitude,
+              longitude: office.longitude,
+              timestamp: tsFace,
+              selfieSha256: selfieHash,
+            }),
+            'utf8',
+          ),
+          devA.privateKey,
+        )
+        .toString('base64');
+
+      await expect(
+        service.recordAttendanceEvent(
+          {
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            accuracyMeters: 10,
+            isMocked: false,
+            punchNonce: chFace.nonce,
+            timestamp: tsFace,
+            deviceId: 'dev-A',
+            deviceSignature: sigFace,
+            photoUrl: validSelfie,
+          },
+          user,
+        ),
+      ).rejects.toThrow(/Selfie face verification failed/i);
+
+      // 6) Matching face with NO prior liveLocation holds punch as SUSPICIOUS (ABSENT, NOT VALID/PRESENT)
+      (faceMock.extractFaceDescriptor as jest.Mock).mockResolvedValueOnce({
+        descriptor: enrolledDesc,
+        detectionScore: 0.99,
+      });
+      const chCold = await service.issuePunchChallenge(user, 'dev-A');
+      const tsCold = Date.now();
+      const sigCold = crypto
+        .sign(
+          'sha256',
+          Buffer.from(
+            AttendanceService.buildPunchSignaturePayload({
+              nonce: chCold.nonce,
+              eventType: AttendanceEventType.CHECK_IN,
+              latitude: office.latitude,
+              longitude: office.longitude,
+              timestamp: tsCold,
+              selfieSha256: selfieHash,
+            }),
+            'utf8',
+          ),
+          devA.privateKey,
+        )
+        .toString('base64');
+
+      const heldRes: any = await service.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: office.latitude,
+          longitude: office.longitude,
+          accuracyMeters: 10,
+          isMocked: false,
+          punchNonce: chCold.nonce,
+          timestamp: tsCold,
+          deviceId: 'dev-A',
+          deviceSignature: sigCold,
+          photoUrl: validSelfie,
+        },
+        user,
+      );
+
+      expect(heldRes.heldForReview).toBe(true);
+      expect(heldRes.validationStatus).toBe(GeofenceValidationStatus.SUSPICIOUS);
+      expect(heldRes.status).toBe(AttendanceStatus.ABSENT);
+      expect(heldRes.reviewReasons).toContain('[NoCorroboratingLiveLocation]');
+
+      // 7) HR approves flagged punch -> promotes event to VALID and AttendanceRecord to PRESENT
+      prismaMock.attendanceEvent.findUnique.mockResolvedValueOnce({
+        id: 'evt-held-1',
+        eventType: AttendanceEventType.CHECK_IN,
+        timestamp: new Date(tsCold),
+        isWithinGeofence: true,
+        distanceMeters: 0,
+        attendanceRecord: { id: 'att-1', firstCheckIn: null, isLate: false, lateMinutes: 0 },
+        employee: {
+          id: 'emp-1',
+          companyId: 'comp-1',
+          workLocationType: 'ON_SITE',
+          employmentType: 'OFFICE',
+          shift: { startTime: '09:00', endTime: '17:30', gracePeriodMinutes: 30 },
+          officeLocation: office,
+        },
+        officeLocation: office,
+      });
+      await service.reviewFlaggedEvent(
+        'evt-held-1',
+        { decision: 'APPROVE', reviewRemarks: 'Confirmed via CCTV' },
+        { ...user, roles: ['HR_ADMIN'] },
+      );
+      expect(prismaMock.attendanceRecord.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'att-1' },
+          data: expect.objectContaining({ status: AttendanceStatus.PRESENT }),
+        }),
+      );
+
+      // 8) When REQUIRE_PLAY_INTEGRITY=true, requests without integrityToken are rejected
+      process.env.REQUIRE_PLAY_INTEGRITY = 'true';
+      const chAttest = await service.issuePunchChallenge(user, 'dev-A');
+      const tsAttest = Date.now();
+      const sigAttest = crypto
+        .sign(
+          'sha256',
+          Buffer.from(
+            AttendanceService.buildPunchSignaturePayload({
+              nonce: chAttest.nonce,
+              eventType: AttendanceEventType.CHECK_IN,
+              latitude: office.latitude,
+              longitude: office.longitude,
+              timestamp: tsAttest,
+              selfieSha256: selfieHash,
+            }),
+            'utf8',
+          ),
+          devA.privateKey,
+        )
+        .toString('base64');
+
+      await expect(
+        service.recordAttendanceEvent(
+          {
+            eventType: AttendanceEventType.CHECK_IN,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            accuracyMeters: 10,
+            isMocked: false,
+            punchNonce: chAttest.nonce,
+            timestamp: tsAttest,
+            deviceId: 'dev-A',
+            deviceSignature: sigAttest,
+            photoUrl: validSelfie,
+          },
+          user,
+        ),
+      ).rejects.toThrow(/Google Play Integrity token is required/i);
     } finally {
       writeSpy.mockRestore();
     }

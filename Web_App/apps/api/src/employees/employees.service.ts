@@ -4,6 +4,7 @@ import {
   ConflictException,
   ForbiddenException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service';
@@ -18,6 +19,7 @@ import {
   decodeBase64Image,
   validateImageBuffer,
 } from '../common/utils/image-validation.util';
+import { FaceRecognitionService } from '../common/services/face-recognition.service';
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
 
@@ -35,7 +37,10 @@ function getHighestRoleRank(roles: string[] = [], isSuperAdmin = false): number 
 
 @Injectable()
 export class EmployeesService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private faceRecognition?: FaceRecognitionService,
+  ) {}
 
   private async resolveDepartmentId(
     client: any,
@@ -166,8 +171,9 @@ export class EmployeesService {
     ]);
 
     return {
-      items: items.map((emp) => ({
+      items: items.map(({ faceDescriptor: _fd, ...emp }) => ({
         ...emp,
+        faceEnrolled: Boolean(emp.faceEnrolledAt),
         deviceUserId: (emp as any).deviceUserId || emp.emergencyContactRelation || emp.employeeCode,
         officeLocation: emp.officeLocation
           ? {
@@ -236,8 +242,10 @@ export class EmployeesService {
       }
     }
 
+    const { faceDescriptor: _fd, ...safeEmployee } = employee as any;
     return {
-      ...employee,
+      ...safeEmployee,
+      faceEnrolled: Boolean(employee.faceEnrolledAt),
       officeLocation: employee.officeLocation
         ? {
             ...employee.officeLocation,
@@ -650,6 +658,125 @@ export class EmployeesService {
       message: 'Profile picture updated successfully',
       avatarUrl: relativeUrl,
       employee: updated,
+    };
+  }
+
+  async enrollFace(
+    targetEmployeeId: string,
+    user: AuthenticatedUser,
+    photoData: { buffer?: Buffer; base64?: string; filename?: string },
+  ) {
+    if (!this.faceRecognition) {
+      throw new BadRequestException('Face recognition engine is not available');
+    }
+
+    const employee = await this.prisma.employee.findUnique({
+      where: { id: targetEmployeeId },
+    });
+    if (!employee) {
+      throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
+    }
+    if (!user.isSuperAdmin && employee.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot modify an employee from another company');
+    }
+
+    let fileBuffer: Buffer;
+    if (photoData.buffer) {
+      fileBuffer = photoData.buffer;
+    } else if (photoData.base64) {
+      fileBuffer = decodeBase64Image(photoData.base64);
+    } else {
+      throw new BadRequestException('No face enrollment photo provided');
+    }
+
+    const { extension } = validateImageBuffer(fileBuffer, {
+      maxBytes: 5 * 1024 * 1024,
+      minBytes: 2048,
+      minWidth: 100,
+      minHeight: 100,
+      label: 'Face enrollment photo',
+    });
+
+    const { descriptor, detectionScore } =
+      await this.faceRecognition.extractFaceDescriptor(fileBuffer);
+
+    const facesDirPath = path.join(process.cwd(), 'uploads', 'faces');
+    if (!fs.existsSync(facesDirPath)) {
+      fs.mkdirSync(facesDirPath, { recursive: true });
+    }
+    const filename = `face-enrolled-${employee.id}-${Date.now()}.${extension}`;
+    const filePath = path.join(facesDirPath, filename);
+    await fs.promises.writeFile(filePath, fileBuffer);
+    const relativeUrl = `/uploads/faces/${filename}`;
+
+    const enrolledAt = new Date();
+    await this.prisma.employee.update({
+      where: { id: employee.id },
+      data: {
+        facePhotoUrl: relativeUrl,
+        faceDescriptor: descriptor,
+        faceEnrolledAt: enrolledAt,
+      },
+    });
+
+    await this.prisma.auditLog?.create?.({
+      data: {
+        companyId: employee.companyId,
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'EMPLOYEE_FACE_ENROLLED',
+        entityName: 'Employee',
+        entityId: employee.id,
+        afterJson: JSON.stringify({
+          facePhotoUrl: relativeUrl,
+          detectionScore,
+          enrolledAt: enrolledAt.toISOString(),
+        }),
+        reason: 'HR enrolled employee reference face photo for attendance verification',
+      },
+    });
+
+    return {
+      message: 'Face photo enrolled successfully',
+      facePhotoUrl: relativeUrl,
+      faceEnrolled: true,
+      faceEnrolledAt: enrolledAt.toISOString(),
+      detectionScore,
+    };
+  }
+
+  async resetTrustedDevices(targetEmployeeId: string, user: AuthenticatedUser) {
+    const employee = await this.prisma.employee.findUnique({
+      where: { id: targetEmployeeId },
+    });
+    if (!employee) {
+      throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
+    }
+    if (!user.isSuperAdmin && employee.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot modify an employee from another company');
+    }
+
+    const res = await this.prisma.trustedDevice.updateMany({
+      where: { userId: employee.userId, isActive: true },
+      data: { isActive: false },
+    });
+
+    await this.prisma.auditLog?.create?.({
+      data: {
+        companyId: employee.companyId,
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'EMPLOYEE_DEVICE_BINDING_RESET',
+        entityName: 'Employee',
+        entityId: employee.id,
+        afterJson: JSON.stringify({ deactivatedDevices: res.count }),
+        reason: 'HR reset bound trusted mobile device(s)',
+      },
+    });
+
+    return {
+      message: 'Bound mobile devices reset successfully. Next mobile login will bind a new device.',
+      deactivatedCount: res.count,
     };
   }
 

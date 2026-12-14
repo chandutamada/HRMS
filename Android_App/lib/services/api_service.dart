@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import '../core/constants/api_constants.dart';
+import 'device_security_service.dart';
 
 
 
@@ -114,6 +115,7 @@ class ApiService {
   }
 
   Future<void> clearAuth() async {
+    DeviceSecurityService().clearRegistrationCache();
     try {
       await secureStorage.deleteAll();
     } catch (_) {}

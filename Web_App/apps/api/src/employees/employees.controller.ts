@@ -87,6 +87,38 @@ export class EmployeesController {
     );
   }
 
+  @Post(':id/face')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiConsumes('multipart/form-data', 'application/json')
+  @ApiOperation({ summary: 'Enroll employee reference face photo & descriptor for attendance verification (HR/Admin)' })
+  enrollEmployeeFace(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @UploadedFile() file?: Express.Multer.File,
+    @Body() body?: { photoBase64?: string; filename?: string },
+  ) {
+    return this.employeesService.enrollFace(
+      id,
+      user,
+      {
+        buffer: file?.buffer,
+        base64: body?.photoBase64,
+        filename: file?.originalname || body?.filename,
+      },
+    );
+  }
+
+  @Delete(':id/devices')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Reset bound trusted mobile devices for an employee (HR/Admin)' })
+  resetEmployeeDevices(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.employeesService.resetTrustedDevices(id, user);
+  }
+
   @Get('departments')
   @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @ApiOperation({ summary: 'List departments for the active company' })

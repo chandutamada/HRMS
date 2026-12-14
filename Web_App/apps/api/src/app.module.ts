@@ -4,6 +4,7 @@ import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { PrismaModule } from './prisma/prisma.module';
+import { FaceRecognitionModule } from './common/services/face-recognition.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { CompanyIsolationGuard } from './common/guards/company-isolation.guard';
 import { AuthModule } from './auth/auth.module';
@@ -35,6 +36,7 @@ import { TrackingModule } from './tracking/tracking.module';
     ]),
     ScheduleModule.forRoot(),
     PrismaModule,
+    FaceRecognitionModule,
     AuthModule,
     CompaniesModule,
     OfficesModule,

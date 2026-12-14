@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { downloadSheetFromObjects } from '@/lib/excel';
-import { api } from '@/lib/api';
+import { api, API_BASE_URL, resolveApiUrl } from '@/lib/api';
 import {
   Users,
   Banknote,
@@ -502,7 +502,7 @@ export default function MonthlyPayrollOverviewView({
                         <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 font-bold text-slate-700 text-xs shrink-0 border border-slate-200 overflow-hidden">
                           {emp.avatarUrl ? (
                             <img
-                              src={emp.avatarUrl.startsWith('http') ? emp.avatarUrl : `http://localhost:4000${emp.avatarUrl}`}
+                              src={resolveApiUrl(emp.avatarUrl)}
                               alt={emp.fullName}
                               className="h-full w-full object-cover"
                             />
@@ -614,7 +614,7 @@ export default function MonthlyPayrollOverviewView({
                         {/* Download PDF Button (if finalized) */}
                         {emp.isFinalized && emp.recordId && (
                           <a
-                            href={`http://localhost:4000/api/payroll/payslips/${emp.recordId}/pdf`}
+                            href={`${API_BASE_URL}/payroll/payslips/${emp.recordId}/pdf`}
                             target="_blank"
                             rel="noreferrer"
                             className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100 transition shadow-xs"

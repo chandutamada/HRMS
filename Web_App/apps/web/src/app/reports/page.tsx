@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { api } from '@/lib/api';
+import { api, API_BASE_URL } from '@/lib/api';
 import {
   BarChart3,
   Download,
@@ -47,7 +47,7 @@ export default function ReportsPage() {
 
   const handleDownloadCsv = () => {
     window.open(
-      `http://localhost:4000/api/reports/attendance-csv?date=${exportDate}${
+      `${API_BASE_URL}/reports/attendance-csv?date=${exportDate}${
         activeCompany?.id ? `&companyId=${activeCompany.id}` : ''
       }`,
       '_blank',

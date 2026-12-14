@@ -12,6 +12,7 @@ export interface AuthenticatedUser {
   permissions: string[];
   employeeId?: string | null;
   officeLocationId?: string | null;
+  sessionId?: string | null;
 }
 
 export const CurrentUser = createParamDecorator(

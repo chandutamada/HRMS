@@ -1,4 +1,12 @@
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api';
+export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api';
+export const API_ORIGIN = API_BASE_URL.replace(/\/api\/?$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!path) return '';
+  if (path.startsWith('http://') || path.startsWith('https://')) return path;
+  const clean = path.startsWith('/') ? path : `/${path}`;
+  return `${API_ORIGIN}${clean}`;
+}
 
 class ApiClient {
   private getHeaders(customHeaders: Record<string, string> = {}) {

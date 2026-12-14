@@ -107,6 +107,9 @@ export default function EmployeesPage() {
   const [editError, setEditError] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [faceMsg, setFaceMsg] = useState('Upload a clear frontal photo to enable facial attendance.');
+  const [faceFile, setFaceFile] = useState<File | null>(null);
+  const [isEnrollingFace, setIsEnrollingFace] = useState(false);
+  const [isResettingDevice, setIsResettingDevice] = useState(false);
 
   // Shift Form State
   const [shiftId, setShiftId] = useState('');
@@ -409,7 +412,57 @@ export default function EmployeesPage() {
     setEditWorkMode(emp.workLocationType === 'OFF_SITE' || emp.workLocationType === 'REMOTE' ? 'wfh' : 'office');
     setEditJoining(emp.joiningDate ? emp.joiningDate.split('T')[0] : '');
     setEditShiftId(emp.shiftId || '');
+    setFaceFile(null);
+    setFaceMsg(
+      emp.faceEnrolled
+        ? '✓ Reference face photo enrolled. Upload a new photo to replace it.'
+        : 'Upload a clear frontal photo to enable facial attendance.',
+    );
     setShowEditModal(true);
+  };
+
+  const handleEnrollFace = async () => {
+    if (!editingEmp || !faceFile) {
+      setFaceMsg('Please select a frontal face image first.');
+      return;
+    }
+    setIsEnrollingFace(true);
+    setFaceMsg('Extracting facial descriptor & enrolling...');
+    try {
+      const photoBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected image'));
+        reader.readAsDataURL(faceFile);
+      });
+      await api.post(`/employees/${editingEmp.id}/face`, {
+        photoBase64,
+        filename: faceFile.name,
+      });
+      setFaceMsg('✓ Face photo enrolled and descriptor saved successfully.');
+      setFaceFile(null);
+      await fetchEmployees();
+    } catch (err: any) {
+      setFaceMsg(err?.message || 'Face enrollment failed.');
+    } finally {
+      setIsEnrollingFace(false);
+    }
+  };
+
+  const handleResetDeviceBinding = async () => {
+    if (!editingEmp) return;
+    if (!confirm(`Reset bound mobile device for ${editingEmp.firstName} ${editingEmp.lastName}?`)) {
+      return;
+    }
+    setIsResettingDevice(true);
+    try {
+      const res: any = await api.delete(`/employees/${editingEmp.id}/devices`);
+      alert(res?.message || 'Bound mobile device(s) reset.');
+    } catch (err: any) {
+      alert(err?.message || 'Failed to reset device binding');
+    } finally {
+      setIsResettingDevice(false);
+    }
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -1253,16 +1306,37 @@ export default function EmployeesPage() {
                 </select>
               </div>
 
-              {/* Facial Enrolment Card */}
+              {/* Facial Enrolment & Device Binding Card */}
               <div className="p-3 rounded-xl bg-purple-50/60 border border-purple-100 space-y-2">
                 <span className="font-semibold text-purple-900 block">Face Enrolment (for facial check-in)</span>
                 <div className="flex items-center gap-2">
-                  <input type="file" accept="image/*" className="text-xs file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:bg-purple-600 file:text-white" />
-                  <button type="button" onClick={() => setFaceMsg('✓ Face photo enrolled successfully.')} className="px-3 py-1 bg-purple-600 text-white rounded-lg text-xs font-semibold">
-                    Enroll
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={(e) => setFaceFile(e.target.files?.[0] || null)}
+                    className="text-xs file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:bg-purple-600 file:text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={isEnrollingFace || !faceFile}
+                    onClick={handleEnrollFace}
+                    className="px-3 py-1 bg-purple-600 text-white rounded-lg text-xs font-semibold disabled:opacity-50"
+                  >
+                    {isEnrollingFace ? 'Enrolling...' : 'Enroll'}
                   </button>
                 </div>
                 <p className="text-[11px] text-purple-700">{faceMsg}</p>
+                <div className="pt-2 border-t border-purple-200/60 flex items-center justify-between">
+                  <span className="text-[11px] text-slate-600">Employee changed mobile phone?</span>
+                  <button
+                    type="button"
+                    disabled={isResettingDevice}
+                    onClick={handleResetDeviceBinding}
+                    className="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 text-[11px] font-semibold hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    {isResettingDevice ? 'Resetting...' : 'Reset Bound Device'}
+                  </button>
+                </div>
               </div>
 
               {editError && (
