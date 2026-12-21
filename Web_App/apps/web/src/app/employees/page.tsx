@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useRef } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { api } from '@/lib/api';
+import { api, resolveApiUrl } from '@/lib/api';
 import {
   downloadWorkbookFromSheets,
   readFirstSheetAsObjects,
@@ -435,10 +435,20 @@ export default function EmployeesPage() {
         reader.onerror = () => reject(new Error('Failed to read selected image'));
         reader.readAsDataURL(faceFile);
       });
-      await api.post(`/employees/${editingEmp.id}/face`, {
+      const res = await api.post<any>(`/employees/${editingEmp.id}/face`, {
         photoBase64,
         filename: faceFile.name,
       });
+      setEditingEmp((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              facePhotoUrl: res?.facePhotoUrl || prev.facePhotoUrl,
+              faceEnrolled: true,
+              faceEnrolledAt: res?.faceEnrolledAt || new Date().toISOString(),
+            }
+          : prev,
+      );
       setFaceMsg('✓ Face photo enrolled and descriptor saved successfully.');
       setFaceFile(null);
       await fetchEmployees();
@@ -939,7 +949,32 @@ export default function EmployeesPage() {
                       </td>
                       <td className="p-3 text-slate-400 font-mono">{idx + 1}</td>
                       <td className="p-3 font-semibold text-slate-900">
-                        {emp.firstName} {emp.lastName}
+                        <div className="flex items-center gap-2.5">
+                          {emp.facePhotoUrl || emp.avatarUrl ? (
+                            <img
+                              src={resolveApiUrl(emp.facePhotoUrl || emp.avatarUrl)}
+                              alt={`${emp.firstName || ''} ${emp.lastName || ''}`.trim()}
+                              className="h-8 w-8 rounded-full object-cover border border-slate-200 shrink-0"
+                            />
+                          ) : (
+                            <div className="h-8 w-8 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center text-[11px] font-bold shrink-0">
+                              {(emp.firstName?.[0] || '') + (emp.lastName?.[0] || '')}
+                            </div>
+                          )}
+                          <div>
+                            <div className="flex items-center gap-1.5">
+                              <span>{emp.firstName} {emp.lastName}</span>
+                              {emp.faceEnrolled && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[9px] font-semibold"
+                                  title="Face reference photo enrolled"
+                                >
+                                  Face ID
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
                       </td>
                       <td className="p-3 text-slate-500 font-mono">{emp.employeeCode}</td>
                       <td className="p-3">
@@ -1358,7 +1393,31 @@ export default function EmployeesPage() {
 
               {/* Facial Enrolment & Device Binding Card */}
               <div className="p-3 rounded-xl bg-purple-50/60 border border-purple-100 space-y-2">
-                <span className="font-semibold text-purple-900 block">Face Enrolment (for facial check-in)</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-purple-900">Face Enrolment (for facial check-in)</span>
+                  {editingEmp?.faceEnrolled && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                      Locked (HR can replace)
+                    </span>
+                  )}
+                </div>
+                {editingEmp?.facePhotoUrl && (
+                  <div className="flex items-center gap-3 p-2 rounded-lg bg-white border border-purple-100">
+                    <img
+                      src={resolveApiUrl(editingEmp.facePhotoUrl)}
+                      alt="Enrolled face reference"
+                      className="h-12 w-12 rounded-lg object-cover border border-purple-200 shrink-0"
+                    />
+                    <div className="text-[11px] text-slate-600 leading-snug">
+                      <p className="font-semibold text-slate-800">Active Reference Photo</p>
+                      {editingEmp?.faceEnrolledAt && (
+                        <p className="text-slate-500">
+                          Enrolled: {new Date(editingEmp.faceEnrolledAt).toLocaleString()}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
                   <input
                     type="file"
@@ -1372,7 +1431,7 @@ export default function EmployeesPage() {
                     onClick={handleEnrollFace}
                     className="px-3 py-1 bg-purple-600 text-white rounded-lg text-xs font-semibold disabled:opacity-50"
                   >
-                    {isEnrollingFace ? 'Enrolling...' : 'Enroll'}
+                    {isEnrollingFace ? 'Enrolling...' : editingEmp?.faceEnrolled ? 'Replace' : 'Enroll'}
                   </button>
                 </div>
                 <p className="text-[11px] text-purple-700">{faceMsg}</p>

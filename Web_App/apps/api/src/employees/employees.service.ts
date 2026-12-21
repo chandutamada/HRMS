@@ -805,23 +805,12 @@ export class EmployeesService {
     };
   }
 
-  async enrollFace(
-    targetEmployeeId: string,
-    user: AuthenticatedUser,
+  private async prepareEnrolledFacePhoto(
+    employeeId: string,
     photoData: { buffer?: Buffer; base64?: string; filename?: string },
   ) {
     if (!this.faceRecognition) {
       throw new BadRequestException('Face recognition engine is not available');
-    }
-
-    const employee = await this.prisma.employee.findUnique({
-      where: { id: targetEmployeeId },
-    });
-    if (!employee) {
-      throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
-    }
-    if (!user.isSuperAdmin && employee.companyId !== user.companyId) {
-      throw new ForbiddenException('You cannot modify an employee from another company');
     }
 
     let fileBuffer: Buffer;
@@ -848,17 +837,128 @@ export class EmployeesService {
     if (!fs.existsSync(facesDirPath)) {
       fs.mkdirSync(facesDirPath, { recursive: true });
     }
-    const filename = `face-enrolled-${employee.id}-${Date.now()}.${extension}`;
+    const filename = `face-enrolled-${employeeId}-${Date.now()}.${extension}`;
     const filePath = path.join(facesDirPath, filename);
     await fs.promises.writeFile(filePath, fileBuffer);
-    const relativeUrl = `/uploads/faces/${filename}`;
 
+    return {
+      relativeUrl: `/uploads/faces/${filename}`,
+      filePath,
+      descriptor,
+      detectionScore,
+    };
+  }
+
+  /**
+   * One-time automatic self-enrollment from an employee's bound mobile device.
+   * Rejects once faceEnrolledAt is set so only HR can replace or reset the photo afterward.
+   */
+  async enrollSelfFace(
+    user: AuthenticatedUser,
+    photoData: { buffer?: Buffer; base64?: string; filename?: string; deviceId?: string },
+  ) {
+    const employee = await this.prisma.employee.findFirst({
+      where: { userId: user.id },
+    });
+    if (!employee) {
+      throw new NotFoundException('Employee record not found for this user');
+    }
+
+    if (employee.faceEnrolledAt || (employee as any).faceDescriptor) {
+      throw new ForbiddenException(
+        'Face reference photo is already enrolled and locked. Contact HR to replace or reset it.',
+      );
+    }
+
+    const requireDeviceBinding = process.env.REQUIRE_DEVICE_SIGNATURE !== 'false';
+    const cleanDeviceId = photoData.deviceId?.trim();
+    if (requireDeviceBinding) {
+      if (!cleanDeviceId) {
+        throw new ForbiddenException(
+          'Self-enrollment must be completed on your bound mobile device.',
+        );
+      }
+      const trustedDevice = await this.prisma.trustedDevice?.findFirst?.({
+        where: { userId: user.id, deviceId: cleanDeviceId, isActive: true },
+      });
+      if (!trustedDevice) {
+        throw new ForbiddenException(
+          'Device is not bound to your account or has been revoked. Sign in on the official mobile app first.',
+        );
+      }
+    }
+
+    const prepared = await this.prepareEnrolledFacePhoto(employee.id, photoData);
+    const enrolledAt = new Date();
+
+    const updated = await this.prisma.employee.updateMany({
+      where: {
+        id: employee.id,
+        faceEnrolledAt: null,
+      },
+      data: {
+        facePhotoUrl: prepared.relativeUrl,
+        faceDescriptor: prepared.descriptor,
+        faceEnrolledAt: enrolledAt,
+      },
+    });
+
+    if (updated.count !== 1) {
+      await fs.promises.unlink(prepared.filePath).catch(() => undefined);
+      throw new ForbiddenException(
+        'Face reference photo is already enrolled and locked. Contact HR to replace or reset it.',
+      );
+    }
+
+    await this.prisma.auditLog?.create?.({
+      data: {
+        companyId: employee.companyId,
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'EMPLOYEE_SELF_FACE_ENROLLED',
+        entityName: 'Employee',
+        entityId: employee.id,
+        afterJson: JSON.stringify({
+          facePhotoUrl: prepared.relativeUrl,
+          detectionScore: prepared.detectionScore,
+          deviceId: cleanDeviceId || null,
+          enrolledAt: enrolledAt.toISOString(),
+        }),
+        reason: 'Employee completed one-time mobile face self-enrollment (locked after capture)',
+      },
+    });
+
+    return {
+      message: 'Face photo enrolled and locked successfully',
+      facePhotoUrl: prepared.relativeUrl,
+      faceEnrolled: true,
+      faceEnrolledAt: enrolledAt.toISOString(),
+      detectionScore: prepared.detectionScore,
+    };
+  }
+
+  async enrollFace(
+    targetEmployeeId: string,
+    user: AuthenticatedUser,
+    photoData: { buffer?: Buffer; base64?: string; filename?: string },
+  ) {
+    const employee = await this.prisma.employee.findUnique({
+      where: { id: targetEmployeeId },
+    });
+    if (!employee) {
+      throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
+    }
+    if (!user.isSuperAdmin && employee.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot modify an employee from another company');
+    }
+
+    const prepared = await this.prepareEnrolledFacePhoto(employee.id, photoData);
     const enrolledAt = new Date();
     await this.prisma.employee.update({
       where: { id: employee.id },
       data: {
-        facePhotoUrl: relativeUrl,
-        faceDescriptor: descriptor,
+        facePhotoUrl: prepared.relativeUrl,
+        faceDescriptor: prepared.descriptor,
         faceEnrolledAt: enrolledAt,
       },
     });
@@ -872,8 +972,8 @@ export class EmployeesService {
         entityName: 'Employee',
         entityId: employee.id,
         afterJson: JSON.stringify({
-          facePhotoUrl: relativeUrl,
-          detectionScore,
+          facePhotoUrl: prepared.relativeUrl,
+          detectionScore: prepared.detectionScore,
           enrolledAt: enrolledAt.toISOString(),
         }),
         reason: 'HR enrolled employee reference face photo for attendance verification',
@@ -882,10 +982,10 @@ export class EmployeesService {
 
     return {
       message: 'Face photo enrolled successfully',
-      facePhotoUrl: relativeUrl,
+      facePhotoUrl: prepared.relativeUrl,
       faceEnrolled: true,
       faceEnrolledAt: enrolledAt.toISOString(),
-      detectionScore,
+      detectionScore: prepared.detectionScore,
     };
   }
 

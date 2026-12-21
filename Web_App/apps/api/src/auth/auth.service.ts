@@ -501,6 +501,21 @@ export class AuthService {
       },
     });
 
+    if (!profile) {
+      return profile;
+    }
+
+    if (profile.employee) {
+      const { faceDescriptor: _fd, ...safeEmployee } = profile.employee as any;
+      return {
+        ...profile,
+        employee: {
+          ...safeEmployee,
+          faceEnrolled: Boolean(profile.employee.faceEnrolledAt),
+        },
+      };
+    }
+
     return profile;
   }
 

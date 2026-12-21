@@ -4,6 +4,8 @@ import 'package:image_picker/image_picker.dart';
 import '../core/utils/company_utils.dart';
 import '../services/api_service.dart';
 import '../widgets/change_password_dialog.dart';
+import '../widgets/face_capture_dialog.dart';
+import '../services/device_security_service.dart';
 import 'leave_tab.dart';
 import 'attendance_tab.dart';
 import 'login_screen.dart';
@@ -26,7 +28,10 @@ class ProfileScreen extends StatefulWidget {
 class _ProfileScreenState extends State<ProfileScreen> {
   late Map<String, dynamic> _userData;
   String? _avatarUrl;
+  String? _facePhotoUrl;
+  bool _faceEnrolled = false;
   bool _isUploading = false;
+  bool _isEnrollingFace = false;
 
   @override
   void initState() {
@@ -34,6 +39,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     _userData = Map<String, dynamic>.from(widget.userData);
     final emp = _userData['employee'] as Map<String, dynamic>?;
     _avatarUrl = emp?['avatarUrl']?.toString() ?? _userData['avatarUrl']?.toString();
+    _facePhotoUrl = emp?['facePhotoUrl']?.toString();
+    _faceEnrolled = emp?['faceEnrolled'] == true || emp?['faceEnrolledAt'] != null;
     _fetchLatestProfile();
   }
 
@@ -45,13 +52,72 @@ class _ProfileScreenState extends State<ProfileScreen> {
         setState(() {
           _userData = Map<String, dynamic>.from(data);
           final emp = _userData['employee'] as Map<String, dynamic>?;
-          if (emp != null && emp['avatarUrl'] != null) {
-            _avatarUrl = emp['avatarUrl'].toString();
+          if (emp != null) {
+            if (emp['avatarUrl'] != null) {
+              _avatarUrl = emp['avatarUrl'].toString();
+            }
+            if (emp['facePhotoUrl'] != null) {
+              _facePhotoUrl = emp['facePhotoUrl'].toString();
+            }
+            _faceEnrolled = emp['faceEnrolled'] == true || emp['faceEnrolledAt'] != null;
           }
         });
       }
     } catch (_) {
       // Gracefully retain current profile data
+    }
+  }
+
+  Future<void> _enrollMyFacePhoto() async {
+    if (_faceEnrolled || _isEnrollingFace) return;
+    final emp = _userData['employee'] as Map<String, dynamic>? ?? {};
+    final fullName = '${emp['firstName'] ?? ''} ${emp['lastName'] ?? ''}'.trim();
+    final empCode = emp['employeeCode']?.toString() ?? _userData['employeeCode']?.toString() ?? '';
+
+    final captured = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => FaceCaptureDialog(
+        employeeName: fullName.isEmpty ? 'Employee' : fullName,
+        employeeCode: empCode.isEmpty ? 'EMP' : empCode,
+        title: 'One-Time Face Setup',
+        promptText: 'Take one clear front selfie. Once enrolled, only HR can update or reset it.',
+      ),
+    );
+    if (captured == null || !mounted) return;
+
+    setState(() => _isEnrollingFace = true);
+    try {
+      final result = await DeviceSecurityService().enrollSelfFaceIfNeeded(
+        photoDataUri: captured,
+        userData: _userData,
+        force: true,
+      );
+      if (mounted) {
+        setState(() {
+          _faceEnrolled = true;
+          if (result?['facePhotoUrl'] != null) {
+            _facePhotoUrl = result!['facePhotoUrl'].toString();
+          }
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Face photo enrolled & uploaded to HR portal!'),
+            backgroundColor: Color(0xFF16A34A),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.toString().replaceFirst('Exception: ', '')),
+            backgroundColor: Colors.red.shade700,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isEnrollingFace = false);
     }
   }
 
@@ -530,6 +596,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
                 const SizedBox(height: 16),
                 _buildInfoSection('SECURITY & CREDENTIALS', [
+                  _buildNavTile(
+                    _faceEnrolled ? Icons.verified_user_rounded : Icons.face_retouching_natural_rounded,
+                    _faceEnrolled ? 'Face ID Enrolled & Locked' : 'Enroll Face Photo (1-Time)',
+                    _isEnrollingFace
+                        ? 'Uploading & verifying face photo...'
+                        : _faceEnrolled
+                            ? 'Active on HR portal • Contact HR to update'
+                            : 'Tap to capture front selfie for instant punch-in',
+                    _faceEnrolled || _isEnrollingFace ? () {} : _enrollMyFacePhoto,
+                  ),
+                  const Divider(height: 16, color: Color(0xFFF1F5F9)),
                   _buildNavTile(
                     Icons.lock_reset_rounded,
                     'Change Password',

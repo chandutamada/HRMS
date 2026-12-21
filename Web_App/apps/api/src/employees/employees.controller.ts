@@ -7,6 +7,7 @@ import {
   Body,
   Param,
   Query,
+  Headers,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -62,6 +63,25 @@ export class EmployeesController {
       base64: body?.avatarBase64,
       filename: file?.originalname || body?.filename,
       mimeType: file?.mimetype,
+    });
+  }
+
+  @Post('me/face')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiConsumes('multipart/form-data', 'application/json')
+  @ApiOperation({ summary: 'One-time employee mobile face self-enrollment (locked once enrolled)' })
+  enrollMyFace(
+    @CurrentUser() user: AuthenticatedUser,
+    @UploadedFile() file?: Express.Multer.File,
+    @Body() body?: { photoBase64?: string; filename?: string; deviceId?: string },
+    @Headers('x-device-id') deviceIdHeader?: string,
+  ) {
+    return this.employeesService.enrollSelfFace(user, {
+      buffer: file?.buffer,
+      base64: body?.photoBase64,
+      filename: file?.originalname || body?.filename,
+      deviceId: body?.deviceId || deviceIdHeader,
     });
   }
 

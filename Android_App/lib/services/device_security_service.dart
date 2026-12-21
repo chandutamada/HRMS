@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'api_service.dart';
 import 'location_service.dart';
@@ -25,6 +26,7 @@ class DeviceSecurityService {
 
   DeviceIdentity? _cachedIdentity;
   bool _registeredThisSession = false;
+  bool _faceEnrolledVerified = false;
 
   Future<DeviceIdentity> getOrCreateIdentity() async {
     if (_cachedIdentity != null) return _cachedIdentity!;
@@ -75,6 +77,67 @@ class DeviceSecurityService {
 
   void clearRegistrationCache() {
     _registeredThisSession = false;
+    _faceEnrolledVerified = false;
+  }
+
+  /// Automatically uploads the employee's first front-camera photo to
+  /// POST /employees/me/face when faceEnrolledAt is empty so it appears
+  /// immediately on the HR webpage and locks afterward.
+  Future<Map<String, dynamic>?> enrollSelfFaceIfNeeded({
+    required String photoDataUri,
+    Map<String, dynamic>? userData,
+    bool force = false,
+  }) async {
+    final emp = userData?['employee'];
+    final bool localEnrolled = emp is Map &&
+        (emp['faceEnrolled'] == true || emp['faceEnrolledAt'] != null);
+    if (!force && (_faceEnrolledVerified || localEnrolled)) {
+      return null;
+    }
+
+    final identity = await ensureDeviceRegistered();
+    try {
+      final res = await ApiService().dio.post(
+        '/employees/me/face',
+        data: {
+          'photoBase64': photoDataUri,
+          'filename': 'self-enroll.jpg',
+          'deviceId': identity.deviceId,
+        },
+      );
+      final raw = res.data;
+      final Map<String, dynamic> data = (raw is Map<String, dynamic>)
+          ? (raw['data'] is Map<String, dynamic>
+              ? Map<String, dynamic>.from(raw['data'] as Map)
+              : Map<String, dynamic>.from(raw))
+          : {};
+      _faceEnrolledVerified = true;
+      if (emp is Map) {
+        emp['faceEnrolled'] = true;
+        if (data['faceEnrolledAt'] != null) {
+          emp['faceEnrolledAt'] = data['faceEnrolledAt'];
+        }
+        if (data['facePhotoUrl'] != null) {
+          emp['facePhotoUrl'] = data['facePhotoUrl'];
+        }
+      }
+      return data;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 403) {
+        final msg = e.response?.data is Map
+            ? (e.response?.data['message']?.toString() ?? '')
+            : '';
+        if (msg.toLowerCase().contains('already enrolled')) {
+          _faceEnrolledVerified = true;
+          if (emp is Map) emp['faceEnrolled'] = true;
+          return null;
+        }
+      }
+      final errMsg = e.response?.data is Map
+          ? (e.response?.data['message']?.toString() ?? 'Face enrollment failed')
+          : 'Face enrollment failed';
+      throw Exception(errMsg);
+    }
   }
 
   Future<void> syncPrePunchLiveLocation() async {
@@ -104,8 +167,16 @@ class DeviceSecurityService {
     int? batteryPercentage,
     String? remarks,
     String? photoUrl,
+    Map<String, dynamic>? userData,
   }) async {
     final identity = await ensureDeviceRegistered();
+
+    if (eventType == 'CHECK_IN' && photoUrl != null && photoUrl.isNotEmpty) {
+      await enrollSelfFaceIfNeeded(
+        photoDataUri: photoUrl,
+        userData: userData,
+      );
+    }
 
     final challengeRes = await ApiService().dio.get(
       '/attendance/challenge',

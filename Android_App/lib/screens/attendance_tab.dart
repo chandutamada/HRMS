@@ -176,6 +176,7 @@ class _AttendanceTabState extends State<AttendanceTab> {
         isMocked: pos.isMocked,
         remarks: facePhotoUrl != null ? 'Face ID Verified Check-In' : 'Attendance Tab Punch',
         photoUrl: facePhotoUrl,
+        userData: widget.userData,
       );
 
       final rawData = res.data;

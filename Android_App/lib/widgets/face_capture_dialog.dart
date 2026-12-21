@@ -9,12 +9,16 @@ class FaceCaptureDialog extends StatefulWidget {
   final String employeeName;
   final String employeeCode;
   final String? officeName;
+  final String title;
+  final String promptText;
 
   const FaceCaptureDialog({
     super.key,
     required this.employeeName,
     this.employeeCode = 'SB-001',
     this.officeName = 'Superbee Aeronautics HQ',
+    this.title = 'Face Verification',
+    this.promptText = 'Capture your face selfie using your phone camera before punch-in.',
   });
 
   @override
@@ -57,9 +61,9 @@ class _FaceCaptureDialogState extends State<FaceCaptureDialog>
       final XFile? photo = await picker.pickImage(
         source: ImageSource.camera,
         preferredCameraDevice: CameraDevice.front,
-        maxWidth: 400,
-        maxHeight: 400,
-        imageQuality: 50,
+        maxWidth: 640,
+        maxHeight: 640,
+        imageQuality: 75,
       );
 
       if (photo == null) {
@@ -141,9 +145,9 @@ class _FaceCaptureDialogState extends State<FaceCaptureDialog>
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        'Face Verification',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                      Text(
+                        widget.title,
+                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
                       ),
                       Text(
                         'Employee: ${widget.employeeName} (${widget.employeeCode})',
@@ -182,7 +186,7 @@ class _FaceCaptureDialogState extends State<FaceCaptureDialog>
                     child: Text(
                       _isCaptured
                           ? 'Face photo captured & verified! Punch-in enabled.'
-                          : 'Capture your face selfie using your phone camera before punch-in.',
+                          : widget.promptText,
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w600,

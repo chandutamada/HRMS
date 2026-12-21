@@ -59,6 +59,7 @@ async function bootstrap() {
   const uploadUrlParser = express.urlencoded({ limit: '15mb', extended: true });
   app.use('/api/attendance', uploadJsonParser, uploadUrlParser);
   app.use('/api/employees/me/avatar', uploadJsonParser, uploadUrlParser);
+  app.use('/api/employees/me/face', uploadJsonParser, uploadUrlParser);
   app.use('/api/employees/:id/avatar', uploadJsonParser, uploadUrlParser);
   app.use('/api/employees/:id/face', uploadJsonParser, uploadUrlParser);
   app.use('/api/employees/bulk', uploadJsonParser, uploadUrlParser);

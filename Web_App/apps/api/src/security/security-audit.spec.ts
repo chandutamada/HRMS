@@ -1447,4 +1447,115 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     ).rejects.toThrow(ForbiddenException);
     expect(trackingServiceMock.updateLiveLocation).not.toHaveBeenCalled();
   });
+
+  // #5 One-time mobile self-enrollment (POST /employees/me/face) & Auth profile faceDescriptor sanitization
+  it('#5 enrollSelfFace requires bound device, succeeds once, locks afterward, and getProfile omits descriptor', async () => {
+    const validPng = Buffer.alloc(2500, 0);
+    Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]).copy(validPng, 0);
+    validPng.writeUInt32BE(160, 16);
+    validPng.writeUInt32BE(160, 20);
+    const validPhotoB64 = `data:image/png;base64,${validPng.toString('base64')}`;
+
+    const empRow: any = {
+      id: 'emp-self-1',
+      userId: 'u-self-1',
+      companyId: 'comp-1',
+      facePhotoUrl: null,
+      faceDescriptor: null,
+      faceEnrolledAt: null,
+    };
+
+    const prismaMock: any = {
+      employee: {
+        findFirst: jest.fn(async () => ({ ...empRow })),
+        findUnique: jest.fn(async () => ({ ...empRow })),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          if (where.faceEnrolledAt === null && empRow.faceEnrolledAt === null) {
+            Object.assign(empRow, data);
+            return { count: 1 };
+          }
+          return { count: 0 };
+        }),
+        update: jest.fn(async ({ data }: any) => {
+          Object.assign(empRow, data);
+          return { ...empRow };
+        }),
+      },
+      trustedDevice: {
+        findFirst: jest.fn(async ({ where }: any) =>
+          where.deviceId === 'bound-dev-1' ? { id: 'td-1', userId: 'u-self-1', deviceId: 'bound-dev-1', isActive: true } : null,
+        ),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-1' }) },
+      user: {
+        findUnique: jest.fn(async () => ({
+          id: 'u-self-1',
+          email: 'emp@co.com',
+          employee: { ...empRow },
+          roles: [],
+        })),
+      },
+    };
+
+    const faceMock = {
+      extractFaceDescriptor: jest.fn().mockResolvedValue({
+        descriptor: new Array(128).fill(0.25),
+        detectionScore: 0.99,
+      }),
+    } as unknown as FaceRecognitionService;
+
+    const empService = new EmployeesService(prismaMock, faceMock);
+    const caller: any = { id: 'u-self-1', email: 'emp@co.com', companyId: 'comp-1', roles: ['EMPLOYEE'] };
+
+    // 1) Unbound / missing device blocked
+    await expect(
+      empService.enrollSelfFace(caller, { base64: validPhotoB64, deviceId: 'wrong-dev' }),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2) First-time enrollment from bound device succeeds
+    const writeSpy = jest.spyOn(fs.promises, 'writeFile').mockResolvedValue(undefined);
+    try {
+      const enrolled = await empService.enrollSelfFace(caller, {
+        base64: validPhotoB64,
+        deviceId: 'bound-dev-1',
+      });
+      expect(enrolled.faceEnrolled).toBe(true);
+      expect(enrolled.facePhotoUrl).toMatch(/^\/uploads\/faces\/face-enrolled-emp-self-1-/);
+      expect(empRow.faceEnrolledAt).toBeInstanceOf(Date);
+
+      // 3) Second attempt by employee is locked forever
+      await expect(
+        empService.enrollSelfFace(caller, {
+          base64: validPhotoB64,
+          deviceId: 'bound-dev-1',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // 4) HR can still replace via enrollFace
+      const hrRes = await empService.enrollFace(
+        'emp-self-1',
+        { id: 'hr-1', email: 'hr@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] } as any,
+        { base64: validPhotoB64 },
+      );
+      expect(hrRes.faceEnrolled).toBe(true);
+
+      // 5) AuthService.getProfile strips faceDescriptor and sets faceEnrolled
+      const authSvc = new AuthService(prismaMock, {} as any, {} as any);
+      const profile: any = await authSvc.getProfile(caller);
+      expect(profile.employee.faceDescriptor).toBeUndefined();
+      expect(profile.employee.faceEnrolled).toBe(true);
+      expect(profile.employee.facePhotoUrl).toBeTruthy();
+
+      // 6) Throttle & route access metadata check for enrollMyFace
+      const rolesMeta = Reflect.getMetadata(ROLES_KEY, EmployeesController.prototype.enrollMyFace);
+      const throttleLimit = Reflect.getMetadata('THROTTLER:LIMITdefault', EmployeesController.prototype.enrollMyFace);
+      expect(rolesMeta).toBeUndefined();
+      expect(throttleLimit).toBeLessThanOrEqual(10);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
 });

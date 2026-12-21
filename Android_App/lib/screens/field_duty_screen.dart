@@ -87,6 +87,7 @@ class _FieldDutyScreenState extends State<FieldDutyScreen> with SingleTickerProv
         isMocked: locResult.position!.isMocked,
         remarks: facePhotoUrl != null ? 'Field Duty Face ID Verified Punch' : 'Field Duty Mobile Location-Based Punch',
         photoUrl: facePhotoUrl,
+        userData: widget.userData,
       );
 
       final raw = res.data;

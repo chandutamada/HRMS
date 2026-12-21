@@ -342,6 +342,7 @@ class _HomeTabState extends State<HomeTab> {
         batteryPercentage: batteryLevel,
         remarks: facePhotoUrl != null ? 'Face ID Verified Punch-In' : 'Mobile Quick Action Punch',
         photoUrl: facePhotoUrl,
+        userData: widget.userData,
       );
 
       final rawData = response.data;
