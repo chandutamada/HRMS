@@ -6,8 +6,8 @@ import { Building, Lock, Mail, ArrowRight, ShieldCheck, CheckCircle2 } from 'luc
 
 export default function LoginPage() {
   const { login } = useAuth();
-  const [identifier, setIdentifier] = useState('hr@gramtarang.org');
-  const [password, setPassword] = useState('HrAdmin@GramTarang2026!');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
@@ -25,12 +25,6 @@ export default function LoginPage() {
     }
   };
 
-  const handleDemoFill = (id: string, pass: string) => {
-    setIdentifier(id);
-    setPassword(pass);
-    setError('');
-  };
-
   return (
     <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-slate-900 via-slate-800 to-emerald-950 p-4">
       <div className="w-full max-w-md overflow-hidden rounded-3xl border border-slate-700/50 bg-slate-900/80 p-8 shadow-2xl backdrop-blur-xl">
@@ -43,26 +37,6 @@ export default function LoginPage() {
           <p className="mt-1 text-xs text-slate-400">
             HRMS Enterprise Platform with Geofenced Attendance
           </p>
-        </div>
-
-        {/* HR Administrator Quick Fill */}
-        <div className="mt-6 rounded-2xl border border-slate-700/60 bg-slate-800/40 p-3 text-xs">
-          <span className="block text-[11px] font-semibold text-emerald-400 uppercase tracking-wider mb-2">
-            HR Administrator Access
-          </span>
-          <button
-            type="button"
-            onClick={() => handleDemoFill('hr@gramtarang.org', 'HrAdmin@GramTarang2026!')}
-            className="w-full flex items-center justify-between rounded-xl bg-emerald-950/40 border border-emerald-500/30 hover:bg-emerald-900/50 p-2.5 text-left text-[11px] text-slate-200 transition"
-          >
-            <div>
-              <strong className="block text-emerald-300 text-xs">HR Admin</strong>
-              <span className="text-[11px] text-slate-400">hr@gramtarang.org</span>
-            </div>
-            <span className="text-[10px] font-medium text-emerald-400 bg-emerald-900/50 px-2.5 py-1 rounded-full border border-emerald-500/30">
-              Quick Fill
-            </span>
-          </button>
         </div>
 
         {/* Error message */}

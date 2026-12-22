@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
@@ -11,9 +12,16 @@ import * as fs from 'fs';
 
 async function bootstrap() {
   const logger = new Logger('HRMS_Bootstrap');
-  const app = await NestFactory.create(AppModule, { bodyParser: false });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
 
   const configService = app.get(ConfigService);
+  const trustProxyRaw =
+    configService.get<string>('TRUST_PROXY_HOPS') ||
+    configService.get<string>('TRUST_PROXY') ||
+    '1';
+  const trustProxyHops = Number(trustProxyRaw);
+  app.set('trust proxy', Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
+
   const port = configService.get<number>('PORT') || 4000;
   const prefix = configService.get<string>('API_PREFIX') || '/api';
   const rawOrigins =
@@ -36,6 +44,14 @@ async function bootstrap() {
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
     allowedHeaders: 'Content-Type,Authorization,x-company-id,X-Requested-With,Accept,Origin',
     credentials: true,
+  });
+
+  // Rewrite legacy /uploads/faces/* and /uploads/attendance/* paths to the guarded /api/uploads/* controller
+  app.use((req: express.Request, _res: express.Response, next: express.NextFunction) => {
+    if (req.url.startsWith('/uploads/faces/') || req.url.startsWith('/uploads/attendance/')) {
+      req.url = `/api${req.url}`;
+    }
+    next();
   });
 
   // Global Prefix
@@ -95,8 +111,8 @@ async function bootstrap() {
       }
     },
   };
-  app.use('/uploads', express.static(uploadsDir, uploadStaticOptions));
-  app.use('/api/uploads', express.static(uploadsDir, uploadStaticOptions));
+  app.use('/uploads/avatars', express.static(avatarsDir, uploadStaticOptions));
+  app.use('/api/uploads/avatars', express.static(avatarsDir, uploadStaticOptions));
 
   // Swagger OpenAPI Documentation (disabled in production unless explicitly enabled)
   const isProd = configService.get<string>('NODE_ENV') === 'production';

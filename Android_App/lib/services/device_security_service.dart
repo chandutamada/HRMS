@@ -97,12 +97,40 @@ class DeviceSecurityService {
 
     final identity = await ensureDeviceRegistered();
     try {
+      final challengeRes = await ApiService().dio.get(
+        '/attendance/challenge',
+        queryParameters: {'deviceId': identity.deviceId},
+      );
+      final rawChallenge = challengeRes.data;
+      final challengeData = (rawChallenge is Map && rawChallenge['data'] is Map)
+          ? rawChallenge['data']
+          : rawChallenge;
+      final nonce = challengeData?['nonce']?.toString();
+      if (nonce == null || nonce.isEmpty) {
+        throw Exception('Failed to obtain server challenge nonce for face enrollment');
+      }
+
+      final timestamp = DateTime.now().millisecondsSinceEpoch;
+      final basePayload = '$nonce|FACE_ENROLL|0.000000|0.000000|$timestamp';
+      final signature = await _channel.invokeMethod<String>('signPunchPayload', {
+        'basePayload': basePayload,
+        'photoDataUri': photoDataUri,
+      });
+      if (signature == null || signature.isEmpty) {
+        throw Exception('Failed to sign face enrollment request with device keystore');
+      }
+      final integrityToken = await requestPlayIntegrityToken(nonce);
+
       final res = await ApiService().dio.post(
         '/employees/me/face',
         data: {
           'photoBase64': photoDataUri,
           'filename': 'self-enroll.jpg',
+          'punchNonce': nonce,
+          'timestamp': timestamp,
           'deviceId': identity.deviceId,
+          'deviceSignature': signature,
+          if (integrityToken != null) 'integrityToken': integrityToken,
         },
       );
       final raw = res.data;

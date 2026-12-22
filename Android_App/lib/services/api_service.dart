@@ -27,7 +27,10 @@ class ApiService {
       return trimmed;
     }
     final serverRoot = baseUrl.replaceAll(RegExp(r'/api/?$'), '');
-    final cleanPath = trimmed.startsWith('/') ? trimmed : '/$trimmed';
+    var cleanPath = trimmed.startsWith('/') ? trimmed : '/$trimmed';
+    if (cleanPath.startsWith('/uploads/faces/') || cleanPath.startsWith('/uploads/attendance/')) {
+      cleanPath = '/api$cleanPath';
+    }
     return '$serverRoot$cleanPath';
   }
 

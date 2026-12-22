@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  ConflictException,
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
@@ -296,7 +297,15 @@ export class LeaveService {
         },
         include: {
           leaveType: true,
-          employee: true,
+          employee: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              employeeCode: true,
+              companyId: true,
+            },
+          },
         },
       });
 
@@ -387,7 +396,16 @@ export class LeaveService {
     const app = await this.prisma.leaveApplication.findUnique({
       where: { id },
       include: {
-        employee: true,
+        employee: {
+          select: {
+            id: true,
+            userId: true,
+            firstName: true,
+            lastName: true,
+            employeeCode: true,
+            companyId: true,
+          },
+        },
         leaveType: true,
       },
     });
@@ -407,8 +425,8 @@ export class LeaveService {
     const currentYear = app.startDate.getFullYear();
 
     const result = await this.prisma.$transaction(async (tx) => {
-      const updated = await tx.leaveApplication.update({
-        where: { id },
+      const claimed = await tx.leaveApplication.updateMany({
+        where: { id, status: LeaveStatus.PENDING },
         data: {
           status: dto.status,
           reviewedById: user.id,
@@ -416,6 +434,11 @@ export class LeaveService {
           reviewedAt: new Date(),
         },
       });
+      if (claimed.count !== 1) {
+        throw new ConflictException('Leave application has already been reviewed');
+      }
+
+      const updated = await tx.leaveApplication.findUnique({ where: { id } });
 
       const balance = await tx.leaveBalance.findUnique({
         where: {
@@ -429,17 +452,16 @@ export class LeaveService {
 
       if (dto.status === LeaveStatus.APPROVED) {
         if (balance) {
-          const oldAvail = Number(balance.availableDays);
-          const newAvail = oldAvail - Number(app.totalDays);
-
-          await tx.leaveBalance.update({
+          const updatedBalance = await tx.leaveBalance.update({
             where: { id: balance.id },
             data: {
               usedDays: { increment: app.totalDays },
               pendingDays: { decrement: app.totalDays },
-              availableDays: newAvail,
+              availableDays: { decrement: app.totalDays },
             },
           });
+          const newAvail = Number(updatedBalance.availableDays);
+          const oldAvail = newAvail + Number(app.totalDays);
 
           await tx.leaveBalanceTransaction.create({
             data: {

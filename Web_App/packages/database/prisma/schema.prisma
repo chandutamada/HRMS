@@ -354,6 +354,12 @@ enum EmploymentType {
   FIELD
 }
 
+enum FaceEnrollmentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
 model Employee {
   id                  String           @id @default(uuid())
   userId              String           @unique
@@ -399,10 +405,11 @@ model Employee {
   pfNumber            String?          @db.VarChar(30)
   esiNumber           String?          @db.VarChar(30)
 
-  avatarUrl           String?          @db.VarChar(500)
-  facePhotoUrl        String?          @db.VarChar(500)
-  faceDescriptor      Json?
-  faceEnrolledAt      DateTime?
+  avatarUrl             String?              @db.VarChar(500)
+  facePhotoUrl          String?              @db.VarChar(500)
+  faceDescriptor        Json?
+  faceEnrolledAt        DateTime?
+  faceEnrollmentStatus  FaceEnrollmentStatus @default(APPROVED)
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
 

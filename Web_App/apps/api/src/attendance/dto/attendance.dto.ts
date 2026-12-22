@@ -99,6 +99,7 @@ export class RecordAttendanceEventDto {
   @ApiProperty({ required: false })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   remarks?: string;
 
   @ApiProperty({ required: false, description: 'Base64 data URI or URL of captured face photo selfie' })

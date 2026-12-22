@@ -83,8 +83,23 @@ export class HelpdeskService {
     const ticket = await this.prisma.helpdeskTicket.findUnique({
       where: { id },
       include: {
-        employee: true,
-        assignedTo: true,
+        employee: {
+          select: {
+            id: true,
+            userId: true,
+            firstName: true,
+            lastName: true,
+            employeeCode: true,
+            email: true,
+            companyId: true,
+          },
+        },
+        assignedTo: {
+          select: {
+            id: true,
+            email: true,
+          },
+        },
         messages: {
           include: {
             sender: {

@@ -252,7 +252,7 @@ export class PayrollService {
   async finalizePayroll(payrollPeriodId: string, user: AuthenticatedUser) {
     const period = await this.prisma.payrollPeriod.findUnique({
       where: { id: payrollPeriodId },
-      include: { records: { include: { employee: true } } },
+      include: { records: { include: { employee: { select: { id: true, userId: true } } } } },
     });
 
     if (!period) {
@@ -705,7 +705,7 @@ export class PayrollService {
     const record = await this.prisma.payrollRecord.findUnique({
       where: { id: recordId },
       include: {
-        employee: true,
+        employee: { select: { id: true, userId: true } },
         payrollPeriod: true,
       },
     });

@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Logger,
 } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { Request, Response } from 'express';
 
 @Catch()
@@ -18,8 +19,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>();
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
-    let message: any = 'Internal server error occurred';
+    let message: any = 'Internal server error';
     let errorType = 'InternalServerError';
+    let requestId: string | undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -32,9 +34,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
         errorType = exception.name;
       }
     } else if (exception instanceof Error) {
-      this.logger.error(`Unhandled Exception: ${exception.message}`, exception.stack);
-      message = exception.message;
-      errorType = exception.name;
+      requestId = crypto.randomUUID();
+      this.logger.error(
+        `Unhandled Exception [${requestId}]: ${exception.message}`,
+        exception.stack,
+      );
+      const isProd = process.env.NODE_ENV === 'production';
+      message = isProd ? 'Internal server error' : exception.message;
+      errorType = isProd ? 'InternalServerError' : exception.name;
     }
 
     response.status(status).json({
@@ -42,6 +49,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       statusCode: status,
       error: errorType,
       message: Array.isArray(message) ? message.join('; ') : message,
+      ...(requestId ? { requestId } : {}),
       path: request.url,
       timestamp: new Date().toISOString(),
     });

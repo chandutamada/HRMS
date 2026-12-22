@@ -4,8 +4,8 @@
     <!-- Traccar Database Configuration (PostgreSQL) -->
     <entry key='database.driver'>org.postgresql.Driver</entry>
     <entry key='database.url'>jdbc:postgresql://postgres:5432/traccar</entry>
-    <entry key='database.user'>traccar</entry>
-    <entry key='database.password'>traccar_secret</entry>
+    <entry key='database.user'>${TRACCAR_DB_USER}</entry>
+    <entry key='database.password'>${TRACCAR_DB_PASSWORD}</entry>
 
     <!-- OsmAnd Ingestion Protocol Port -->
     <entry key='osmand.port'>5055</entry>

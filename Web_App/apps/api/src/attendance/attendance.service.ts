@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  ConflictException,
   InternalServerErrorException,
   Optional,
 } from '@nestjs/common';
@@ -10,7 +11,6 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { GoogleAuth } from 'google-auth-library';
 import { PrismaService } from '../prisma/prisma.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import {
@@ -31,6 +31,13 @@ import {
   validateImageBuffer,
 } from '../common/utils/image-validation.util';
 import { FaceRecognitionService } from '../common/services/face-recognition.service';
+import {
+  buildSignedActionPayload,
+  verifyPlayIntegrityToken,
+  consumeChallengeNonce,
+  verifySignedDeviceProof,
+  ChallengeCacheEntry,
+} from '../common/utils/device-attestation.util';
 import {
   AttendanceStatus,
   AttendanceEventType,
@@ -66,9 +73,7 @@ export class AttendanceService {
     timestamp: number;
     selfieSha256?: string;
   }): string {
-    const latStr = Number(params.latitude).toFixed(6);
-    const lonStr = Number(params.longitude).toFixed(6);
-    return `${params.nonce}|${params.eventType}|${latStr}|${lonStr}|${params.timestamp}|${params.selfieSha256 || ''}`;
+    return buildSignedActionPayload(params);
   }
 
   /**
@@ -79,76 +84,7 @@ export class AttendanceService {
     integrityToken?: string,
     expectedBinding?: string,
   ): Promise<void> {
-    if (process.env.REQUIRE_PLAY_INTEGRITY === 'false') {
-      return;
-    }
-
-    const token = integrityToken?.trim();
-    if (!token) {
-      throw new ForbiddenException(
-        'App attestation rejected: Google Play Integrity token is required.',
-      );
-    }
-
-    const packageName = process.env.ANDROID_PACKAGE_NAME?.trim() || 'com.hrms.mobile.mobile';
-    try {
-      const auth = new GoogleAuth({
-        scopes: ['https://www.googleapis.com/auth/playintegrity'],
-      });
-      const client = await auth.getClient();
-      const accessTokenRes = await client.getAccessToken();
-      const accessToken =
-        typeof accessTokenRes === 'string' ? accessTokenRes : accessTokenRes?.token;
-      if (!accessToken) {
-        throw new Error('Failed to acquire Google Play Integrity access token');
-      }
-
-      const resp = await fetch(
-        `https://playintegrity.googleapis.com/v1/${encodeURIComponent(packageName)}:decodeIntegrityToken`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ integrity_token: token }),
-        },
-      );
-      if (!resp.ok) {
-        throw new Error(`Play Integrity HTTP ${resp.status}`);
-      }
-
-      const body: any = await resp.json();
-      const payload = body?.tokenPayloadExternal;
-      const appVerdict = payload?.appIntegrity?.appRecognitionVerdict;
-      const deviceVerdicts: string[] = payload?.deviceIntegrity?.deviceRecognitionVerdict || [];
-      const pkg = payload?.requestDetails?.requestPackageName;
-      const reqNonce = payload?.requestDetails?.nonce;
-
-      if (pkg !== packageName || appVerdict !== 'PLAY_RECOGNIZED') {
-        throw new ForbiddenException(
-          'App attestation failed: Request did not originate from an official Play-recognized build.',
-        );
-      }
-      if (
-        !deviceVerdicts.includes('MEETS_DEVICE_INTEGRITY') &&
-        !deviceVerdicts.includes('MEETS_STRONG_INTEGRITY')
-      ) {
-        throw new ForbiddenException(
-          'App attestation failed: Device failed Play Integrity checks.',
-        );
-      }
-      if (expectedBinding && reqNonce !== expectedBinding) {
-        throw new ForbiddenException(
-          'App attestation failed: Integrity token nonce mismatch.',
-        );
-      }
-    } catch (err) {
-      if (err instanceof ForbiddenException) throw err;
-      throw new ForbiddenException(
-        'App attestation verification failed or Play Integrity credentials are misconfigured.',
-      );
-    }
+    return verifyPlayIntegrityToken(integrityToken, expectedBinding);
   }
 
   /**
@@ -268,71 +204,7 @@ export class AttendanceService {
     punchNonce?: string,
     deviceId?: string,
   ): Promise<boolean> {
-    const requireNonce = process.env.REQUIRE_PUNCH_NONCE !== 'false';
-    if (!punchNonce) {
-      if (requireNonce) {
-        throw new BadRequestException('Punch rejected: Missing punch challenge nonce.');
-      }
-      return false;
-    }
-
-    let entry: {
-      userId: string;
-      sessionId: string | null;
-      deviceId: string | null;
-      expiresAtMs: number;
-    } | null = null;
-
-    if (this.prisma.punchChallenge?.findUnique) {
-      const dbEntry = await this.prisma.punchChallenge.findUnique({
-        where: { nonce: punchNonce },
-      });
-      if (!dbEntry || dbEntry.usedAt) {
-        throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
-      }
-      const consumed = await this.prisma.punchChallenge.updateMany({
-        where: { id: dbEntry.id, usedAt: null },
-        data: { usedAt: new Date() },
-      });
-      if (consumed.count !== 1) {
-        throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
-      }
-      entry = {
-        userId: dbEntry.userId,
-        sessionId: dbEntry.sessionId,
-        deviceId: dbEntry.deviceId,
-        expiresAtMs: new Date(dbEntry.expiresAt).getTime(),
-      };
-    } else {
-      const memEntry = this.punchChallenges.get(punchNonce);
-      if (!memEntry) {
-        throw new BadRequestException('Punch rejected: Invalid or already used punch nonce.');
-      }
-      this.punchChallenges.delete(punchNonce);
-      entry = {
-        userId: memEntry.userId,
-        sessionId: memEntry.sessionId,
-        deviceId: memEntry.deviceId,
-        expiresAtMs: memEntry.expiresAt,
-      };
-    }
-
-    if (entry.userId !== user.id) {
-      throw new BadRequestException('Punch rejected: Punch nonce does not belong to this user.');
-    }
-    if ((entry.sessionId || user.sessionId) && entry.sessionId !== (user.sessionId || null)) {
-      throw new BadRequestException(
-        'Punch rejected: Punch nonce does not belong to the active session.',
-      );
-    }
-    const cleanDeviceId = deviceId?.trim() || null;
-    if (entry.deviceId && entry.deviceId !== cleanDeviceId) {
-      throw new BadRequestException('Punch rejected: Punch nonce does not belong to this device.');
-    }
-    if (entry.expiresAtMs < Date.now()) {
-      throw new BadRequestException('Punch rejected: Punch challenge expired. Please try again.');
-    }
-    return true;
+    return consumeChallengeNonce(this.prisma, this.punchChallenges, user, punchNonce, deviceId);
   }
 
   private async verifyDeviceSignature(
@@ -341,69 +213,21 @@ export class AttendanceService {
     selfieBuffer: Buffer | null,
     now: Date,
   ): Promise<string | null> {
-    const requireDeviceSig = process.env.REQUIRE_DEVICE_SIGNATURE !== 'false';
-    if (!requireDeviceSig && !dto.deviceSignature) {
-      return dto.deviceId?.trim() || null;
-    }
-
-    const deviceId = dto.deviceId?.trim();
-    const signatureB64 = dto.deviceSignature?.trim();
-    if (!deviceId || !signatureB64) {
-      throw new BadRequestException(
-        'Punch rejected: Bound device ID and cryptographic signature are required.',
-      );
-    }
-    if (!dto.punchNonce || dto.timestamp === undefined) {
-      throw new BadRequestException(
-        'Punch rejected: Signed punch requires challenge nonce and client timestamp.',
-      );
-    }
-
-    const trustedDevice = await this.prisma.trustedDevice?.findFirst?.({
-      where: { userId, deviceId, isActive: true },
-    });
-    if (!trustedDevice) {
-      throw new ForbiddenException(
-        'Punch rejected: Device is not bound to your account or has been revoked. Sign in on the official mobile app or ask HR to reset your device binding.',
-      );
-    }
-
-    const selfieSha256 = selfieBuffer
-      ? crypto.createHash('sha256').update(selfieBuffer).digest('hex')
-      : '';
-    const canonicalPayload = AttendanceService.buildPunchSignaturePayload({
-      nonce: dto.punchNonce,
-      eventType: dto.eventType,
-      latitude: dto.latitude,
-      longitude: dto.longitude,
-      timestamp: Number(dto.timestamp),
-      selfieSha256,
-    });
-
-    let verified = false;
-    try {
-      verified = crypto.verify(
-        'sha256',
-        Buffer.from(canonicalPayload, 'utf8'),
-        trustedDevice.publicKeyPem,
-        Buffer.from(signatureB64, 'base64'),
-      );
-    } catch {
-      verified = false;
-    }
-
-    if (!verified) {
-      throw new ForbiddenException('Punch rejected: Invalid device cryptographic signature.');
-    }
-
-    await this.prisma.trustedDevice
-      ?.update?.({
-        where: { id: trustedDevice.id },
-        data: { lastUsedAt: now },
-      })
-      .catch(() => undefined);
-
-    return trustedDevice.deviceId;
+    return verifySignedDeviceProof(
+      this.prisma,
+      userId,
+      {
+        deviceId: dto.deviceId,
+        deviceSignature: dto.deviceSignature,
+        punchNonce: dto.punchNonce,
+        timestamp: dto.timestamp,
+        eventType: dto.eventType,
+        latitude: dto.latitude,
+        longitude: dto.longitude,
+      },
+      selfieBuffer,
+      now,
+    );
   }
 
   private normalizeIp(ip?: string): string | null {
@@ -752,7 +576,9 @@ export class AttendanceService {
         (employee as any).faceDescriptor,
       );
 
-      if (enrolledDescriptor) {
+      const enrollmentStatus = (employee as any).faceEnrollmentStatus || 'APPROVED';
+
+      if (enrolledDescriptor && enrollmentStatus === 'APPROVED') {
         const comparison = this.faceRecognition.compareDescriptors(
           enrolledDescriptor,
           probe.descriptor,
@@ -764,6 +590,10 @@ export class AttendanceService {
             `Punch rejected: Selfie face verification failed (does not match enrolled employee profile; distance=${comparison.distance} > ${comparison.threshold}).`,
           );
         }
+      } else if (enrolledDescriptor && enrollmentStatus === 'PENDING') {
+        faceMatched = false;
+        holdForReview = true;
+        suspicionNotes.push('[FaceEnrollmentPendingReview]');
       } else {
         faceMatched = false;
         holdForReview = true;
@@ -1354,8 +1184,8 @@ export class AttendanceService {
     const isApprove = dto.decision === 'APPROVE';
 
     return this.prisma.$transaction(async (tx) => {
-      const updatedEvent = await tx.attendanceEvent.update({
-        where: { id: event.id },
+      const claimed = await tx.attendanceEvent.updateMany({
+        where: { id: event.id, reviewedAt: null },
         data: {
           validationStatus: isApprove
             ? GeofenceValidationStatus.VALID
@@ -1364,6 +1194,12 @@ export class AttendanceService {
           reviewedAt,
           reviewRemarks: dto.reviewRemarks || (isApprove ? 'Approved by HR' : 'Rejected by HR'),
         },
+      });
+      if (claimed.count !== 1) {
+        throw new ConflictException('Attendance event has already been reviewed');
+      }
+      const updatedEvent = await tx.attendanceEvent.findUnique({
+        where: { id: event.id },
       });
 
       if (isApprove && event.attendanceRecord) {
@@ -1674,7 +1510,17 @@ export class AttendanceService {
   async reviewCorrection(id: string, dto: ReviewCorrectionDto, user: AuthenticatedUser) {
     const correction = await this.prisma.attendanceCorrectionRequest.findUnique({
       where: { id },
-      include: { employee: true },
+      include: {
+        employee: {
+          select: {
+            id: true,
+            companyId: true,
+            firstName: true,
+            lastName: true,
+            employeeCode: true,
+          },
+        },
+      },
     });
 
     if (!correction) {
@@ -1685,15 +1531,25 @@ export class AttendanceService {
       throw new ForbiddenException('Cannot review correction for another company');
     }
 
+    if (correction.status !== CorrectionStatus.PENDING) {
+      throw new BadRequestException(`Correction request is already ${correction.status}`);
+    }
+
     return this.prisma.$transaction(async (tx) => {
-      const updatedCorrection = await tx.attendanceCorrectionRequest.update({
-        where: { id },
+      const claimed = await tx.attendanceCorrectionRequest.updateMany({
+        where: { id, status: CorrectionStatus.PENDING },
         data: {
           status: dto.status,
           reviewedById: user.id,
           reviewRemarks: dto.reviewRemarks,
           reviewedAt: new Date(),
         },
+      });
+      if (claimed.count !== 1) {
+        throw new ConflictException('Correction request has already been reviewed');
+      }
+      const updatedCorrection = await tx.attendanceCorrectionRequest.findUnique({
+        where: { id },
       });
 
       // If approved, update or create AttendanceRecord

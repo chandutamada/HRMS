@@ -17,7 +17,8 @@ import { LoginDto, RefreshTokenDto, ChangePasswordDto, GoogleLoginDto } from './
 import { AuthenticatedUser } from '../common/decorators/current-user.decorator';
 
 const MAX_FAILED_LOGIN_ATTEMPTS = 5;
-const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+const BASE_LOGIN_COOLDOWN_MS = 15 * 1000;
+const MAX_LOGIN_COOLDOWN_MS = 5 * 60 * 1000; // 15 minutes
 
 @Injectable()
 export class AuthService {
@@ -35,22 +36,33 @@ export class AuthService {
 
   private assertNotLocked(lockKey: string) {
     const entry = this.failedLogins.get(lockKey);
-    if (entry && entry.lockedUntil > Date.now()) {
+    if (!entry) return;
+
+    const now = Date.now();
+    // Expire stale tracking records after 15 minutes of inactivity
+    if (entry.lockedUntil > 0 && now - entry.lockedUntil > 15 * 60 * 1000) {
+      this.failedLogins.delete(lockKey);
+      return;
+    }
+
+    if (entry.lockedUntil > now) {
+      const waitSec = Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000));
       throw new HttpException(
-        'Too many failed login attempts. Please try again in 15 minutes.',
+        `Too many failed login attempts. Please wait ${waitSec}s before trying again.`,
         HttpStatus.TOO_MANY_REQUESTS,
       );
-    }
-    if (entry && entry.lockedUntil > 0 && entry.lockedUntil <= Date.now()) {
-      this.failedLogins.delete(lockKey);
     }
   }
 
   private recordFailedLogin(lockKey: string) {
     const prev = this.failedLogins.get(lockKey);
     const nextCount = (prev?.count || 0) + 1;
-    const lockedUntil =
-      nextCount >= MAX_FAILED_LOGIN_ATTEMPTS ? Date.now() + LOGIN_LOCKOUT_MS : 0;
+    let lockedUntil = 0;
+    if (nextCount >= MAX_FAILED_LOGIN_ATTEMPTS) {
+      const exponent = Math.min(nextCount - MAX_FAILED_LOGIN_ATTEMPTS, 4);
+      const cooldownMs = Math.min(MAX_LOGIN_COOLDOWN_MS, BASE_LOGIN_COOLDOWN_MS * 2 ** exponent);
+      lockedUntil = Date.now() + cooldownMs;
+    }
     this.failedLogins.set(lockKey, { count: nextCount, lockedUntil });
   }
 
@@ -172,6 +184,10 @@ export class AuthService {
               email: user.employee.email,
               phone: user.employee.phone,
               avatarUrl: user.employee.avatarUrl,
+              facePhotoUrl: user.employee.facePhotoUrl,
+              faceEnrolled: Boolean(user.employee.faceEnrolledAt),
+              faceEnrolledAt: user.employee.faceEnrolledAt,
+              faceEnrollmentStatus: (user.employee as any).faceEnrollmentStatus || 'APPROVED',
               workLocationType: user.employee.workLocationType,
               employmentType: (user.employee as any).employmentType || (user.employee.workLocationType === 'OFF_SITE' ? 'FIELD' : 'OFFICE'),
               department: user.employee.department?.name,
@@ -317,6 +333,10 @@ export class AuthService {
               email: user.employee.email,
               phone: user.employee.phone,
               avatarUrl: user.employee.avatarUrl,
+              facePhotoUrl: user.employee.facePhotoUrl,
+              faceEnrolled: Boolean(user.employee.faceEnrolledAt),
+              faceEnrolledAt: user.employee.faceEnrolledAt,
+              faceEnrollmentStatus: (user.employee as any).faceEnrollmentStatus || 'APPROVED',
               workLocationType: user.employee.workLocationType,
               employmentType: (user.employee as any).employmentType || (user.employee.workLocationType === 'OFF_SITE' ? 'FIELD' : 'OFFICE'),
               department: user.employee.department?.name,

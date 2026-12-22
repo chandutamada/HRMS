@@ -120,8 +120,15 @@ export class TrackingGateway
       const user = await this.prisma.user.findUnique({
         where: { id: userId },
         include: {
-          roles: { include: { role: true } },
-          employee: true,
+          roles: { select: { role: { select: { name: true } } } },
+          employee: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              employeeCode: true,
+            },
+          },
         },
       });
 

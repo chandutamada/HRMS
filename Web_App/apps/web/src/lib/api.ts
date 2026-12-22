@@ -4,7 +4,10 @@ export const API_ORIGIN = API_BASE_URL.replace(/\/api\/?$/, '');
 export function resolveApiUrl(path: string): string {
   if (!path) return '';
   if (path.startsWith('http://') || path.startsWith('https://')) return path;
-  const clean = path.startsWith('/') ? path : `/${path}`;
+  let clean = path.startsWith('/') ? path : `/${path}`;
+  if (clean.startsWith('/uploads/faces/') || clean.startsWith('/uploads/attendance/')) {
+    clean = `/api${clean}`;
+  }
   return `${API_ORIGIN}${clean}`;
 }
 

@@ -7,6 +7,7 @@ import { PrismaModule } from './prisma/prisma.module';
 import { FaceRecognitionModule } from './common/services/face-recognition.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { CompanyIsolationGuard } from './common/guards/company-isolation.guard';
+import { UploadsController } from './common/controllers/uploads.controller';
 import { AuthModule } from './auth/auth.module';
 import { CompaniesModule } from './companies/companies.module';
 import { OfficesModule } from './offices/offices.module';
@@ -52,6 +53,7 @@ import { TrackingModule } from './tracking/tracking.module';
     AuditModule,
     TrackingModule,
   ],
+  controllers: [UploadsController],
   providers: [
     {
       provide: APP_GUARD,

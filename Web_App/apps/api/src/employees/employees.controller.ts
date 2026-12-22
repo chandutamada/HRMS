@@ -50,7 +50,7 @@ export class EmployeesController {
   }
 
   @Post('me/avatar')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({ summary: 'Upload or update avatar photo for the authenticated employee' })
   uploadMyAvatar(
@@ -68,13 +68,22 @@ export class EmployeesController {
 
   @Post('me/face')
   @Throttle({ default: { limit: 10, ttl: 60000 } })
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({ summary: 'One-time employee mobile face self-enrollment (locked once enrolled)' })
   enrollMyFace(
     @CurrentUser() user: AuthenticatedUser,
     @UploadedFile() file?: Express.Multer.File,
-    @Body() body?: { photoBase64?: string; filename?: string; deviceId?: string },
+    @Body()
+    body?: {
+      photoBase64?: string;
+      filename?: string;
+      deviceId?: string;
+      punchNonce?: string;
+      timestamp?: number | string;
+      deviceSignature?: string;
+      integrityToken?: string;
+    },
     @Headers('x-device-id') deviceIdHeader?: string,
   ) {
     return this.employeesService.enrollSelfFace(user, {
@@ -82,12 +91,16 @@ export class EmployeesController {
       base64: body?.photoBase64,
       filename: file?.originalname || body?.filename,
       deviceId: body?.deviceId || deviceIdHeader,
+      punchNonce: body?.punchNonce,
+      timestamp: body?.timestamp !== undefined ? Number(body.timestamp) : undefined,
+      deviceSignature: body?.deviceSignature,
+      integrityToken: body?.integrityToken,
     });
   }
 
   @Post(':id/avatar')
   @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({ summary: 'Upload or update avatar photo for a specific employee (Admin)' })
   uploadEmployeeAvatar(
@@ -111,7 +124,7 @@ export class EmployeesController {
   @Post(':id/face')
   @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @Throttle({ default: { limit: 10, ttl: 60000 } })
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({ summary: 'Enroll employee reference face photo & descriptor for attendance verification (HR/Admin)' })
   enrollEmployeeFace(
@@ -129,6 +142,17 @@ export class EmployeesController {
         filename: file?.originalname || body?.filename,
       },
     );
+  }
+
+  @Post(':id/face/review')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Approve or reject employee mobile self-enrolled face reference photo' })
+  reviewEmployeeFace(
+    @Param('id') id: string,
+    @Body() body: { decision: 'APPROVE' | 'REJECT'; remarks?: string },
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.employeesService.reviewFaceEnrollment(id, body?.decision, user, body?.remarks);
   }
 
   @Delete(':id/devices')

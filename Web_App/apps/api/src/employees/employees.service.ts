@@ -20,6 +20,12 @@ import {
   validateImageBuffer,
 } from '../common/utils/image-validation.util';
 import { FaceRecognitionService } from '../common/services/face-recognition.service';
+import {
+  MAX_ATTESTATION_TIMESTAMP_DRIFT_MS,
+  verifyPlayIntegrityToken,
+  consumeChallengeNonce,
+  verifySignedDeviceProof,
+} from '../common/utils/device-attestation.util';
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
 
@@ -805,14 +811,11 @@ export class EmployeesService {
     };
   }
 
-  private async prepareEnrolledFacePhoto(
-    employeeId: string,
-    photoData: { buffer?: Buffer; base64?: string; filename?: string },
-  ) {
-    if (!this.faceRecognition) {
-      throw new BadRequestException('Face recognition engine is not available');
-    }
-
+  private validateAndDecodeFaceBuffer(photoData: {
+    buffer?: Buffer;
+    base64?: string;
+    filename?: string;
+  }): Buffer {
     let fileBuffer: Buffer;
     if (photoData.buffer) {
       fileBuffer = photoData.buffer;
@@ -820,6 +823,21 @@ export class EmployeesService {
       fileBuffer = decodeBase64Image(photoData.base64);
     } else {
       throw new BadRequestException('No face enrollment photo provided');
+    }
+
+    validateImageBuffer(fileBuffer, {
+      maxBytes: 5 * 1024 * 1024,
+      minBytes: 2048,
+      minWidth: 100,
+      minHeight: 100,
+      label: 'Face enrollment photo',
+    });
+    return fileBuffer;
+  }
+
+  private async extractAndSaveFacePhoto(employeeId: string, fileBuffer: Buffer) {
+    if (!this.faceRecognition) {
+      throw new BadRequestException('Face recognition engine is not available');
     }
 
     const { extension } = validateImageBuffer(fileBuffer, {
@@ -851,11 +869,21 @@ export class EmployeesService {
 
   /**
    * One-time automatic self-enrollment from an employee's bound mobile device.
-   * Rejects once faceEnrolledAt is set so only HR can replace or reset the photo afterward.
+   * Requires cryptographic device signature + nonce (and Play Integrity when enabled),
+   * stages the reference as PENDING until HR approves, and locks against re-upload.
    */
   async enrollSelfFace(
     user: AuthenticatedUser,
-    photoData: { buffer?: Buffer; base64?: string; filename?: string; deviceId?: string },
+    photoData: {
+      buffer?: Buffer;
+      base64?: string;
+      filename?: string;
+      deviceId?: string;
+      punchNonce?: string;
+      timestamp?: number;
+      deviceSignature?: string;
+      integrityToken?: string;
+    },
   ) {
     const employee = await this.prisma.employee.findFirst({
       where: { userId: user.id },
@@ -870,25 +898,45 @@ export class EmployeesService {
       );
     }
 
-    const requireDeviceBinding = process.env.REQUIRE_DEVICE_SIGNATURE !== 'false';
-    const cleanDeviceId = photoData.deviceId?.trim();
-    if (requireDeviceBinding) {
-      if (!cleanDeviceId) {
-        throw new ForbiddenException(
-          'Self-enrollment must be completed on your bound mobile device.',
-        );
-      }
-      const trustedDevice = await this.prisma.trustedDevice?.findFirst?.({
-        where: { userId: user.id, deviceId: cleanDeviceId, isActive: true },
-      });
-      if (!trustedDevice) {
-        throw new ForbiddenException(
-          'Device is not bound to your account or has been revoked. Sign in on the official mobile app first.',
-        );
+    const fileBuffer = this.validateAndDecodeFaceBuffer(photoData);
+
+    const requireNonce = process.env.REQUIRE_PUNCH_NONCE !== 'false';
+    const requireDeviceSig = process.env.REQUIRE_DEVICE_SIGNATURE !== 'false';
+    if ((requireNonce || requireDeviceSig) && photoData.timestamp === undefined) {
+      throw new BadRequestException('Client timestamp is required for face self-enrollment.');
+    }
+    if (photoData.timestamp !== undefined) {
+      const driftMs = Math.abs(Date.now() - Number(photoData.timestamp));
+      if (!Number.isFinite(driftMs) || driftMs > MAX_ATTESTATION_TIMESTAMP_DRIFT_MS) {
+        throw new BadRequestException('Client timestamp drift exceeds allowed window.');
       }
     }
 
-    const prepared = await this.prepareEnrolledFacePhoto(employee.id, photoData);
+    await verifyPlayIntegrityToken(photoData.integrityToken, photoData.punchNonce);
+    await consumeChallengeNonce(
+      this.prisma,
+      null,
+      user,
+      photoData.punchNonce,
+      photoData.deviceId,
+    );
+    const verifiedDeviceId = await verifySignedDeviceProof(
+      this.prisma,
+      user.id,
+      {
+        deviceId: photoData.deviceId,
+        deviceSignature: photoData.deviceSignature,
+        punchNonce: photoData.punchNonce,
+        timestamp: photoData.timestamp,
+        eventType: 'FACE_ENROLL',
+        latitude: 0,
+        longitude: 0,
+      },
+      fileBuffer,
+      new Date(),
+    );
+
+    const prepared = await this.extractAndSaveFacePhoto(employee.id, fileBuffer);
     const enrolledAt = new Date();
 
     const updated = await this.prisma.employee.updateMany({
@@ -900,7 +948,8 @@ export class EmployeesService {
         facePhotoUrl: prepared.relativeUrl,
         faceDescriptor: prepared.descriptor,
         faceEnrolledAt: enrolledAt,
-      },
+        faceEnrollmentStatus: 'PENDING',
+      } as any,
     });
 
     if (updated.count !== 1) {
@@ -920,18 +969,20 @@ export class EmployeesService {
         entityId: employee.id,
         afterJson: JSON.stringify({
           facePhotoUrl: prepared.relativeUrl,
+          faceEnrollmentStatus: 'PENDING',
           detectionScore: prepared.detectionScore,
-          deviceId: cleanDeviceId || null,
+          deviceId: verifiedDeviceId || null,
           enrolledAt: enrolledAt.toISOString(),
         }),
-        reason: 'Employee completed one-time mobile face self-enrollment (locked after capture)',
+        reason: 'Employee submitted signed mobile face self-enrollment (awaiting HR approval)',
       },
     });
 
     return {
-      message: 'Face photo enrolled and locked successfully',
+      message: 'Face photo uploaded & locked. Awaiting HR approval for verified punch matching.',
       facePhotoUrl: prepared.relativeUrl,
       faceEnrolled: true,
+      faceEnrollmentStatus: 'PENDING',
       faceEnrolledAt: enrolledAt.toISOString(),
       detectionScore: prepared.detectionScore,
     };
@@ -952,7 +1003,8 @@ export class EmployeesService {
       throw new ForbiddenException('You cannot modify an employee from another company');
     }
 
-    const prepared = await this.prepareEnrolledFacePhoto(employee.id, photoData);
+    const fileBuffer = this.validateAndDecodeFaceBuffer(photoData);
+    const prepared = await this.extractAndSaveFacePhoto(employee.id, fileBuffer);
     const enrolledAt = new Date();
     await this.prisma.employee.update({
       where: { id: employee.id },
@@ -960,7 +1012,8 @@ export class EmployeesService {
         facePhotoUrl: prepared.relativeUrl,
         faceDescriptor: prepared.descriptor,
         faceEnrolledAt: enrolledAt,
-      },
+        faceEnrollmentStatus: 'APPROVED',
+      } as any,
     });
 
     await this.prisma.auditLog?.create?.({
@@ -973,6 +1026,7 @@ export class EmployeesService {
         entityId: employee.id,
         afterJson: JSON.stringify({
           facePhotoUrl: prepared.relativeUrl,
+          faceEnrollmentStatus: 'APPROVED',
           detectionScore: prepared.detectionScore,
           enrolledAt: enrolledAt.toISOString(),
         }),
@@ -984,8 +1038,94 @@ export class EmployeesService {
       message: 'Face photo enrolled successfully',
       facePhotoUrl: prepared.relativeUrl,
       faceEnrolled: true,
+      faceEnrollmentStatus: 'APPROVED',
       faceEnrolledAt: enrolledAt.toISOString(),
       detectionScore: prepared.detectionScore,
+    };
+  }
+
+  async reviewFaceEnrollment(
+    targetEmployeeId: string,
+    decision: 'APPROVE' | 'REJECT',
+    user: AuthenticatedUser,
+    remarks?: string,
+  ) {
+    if (decision !== 'APPROVE' && decision !== 'REJECT') {
+      throw new BadRequestException('Decision must be APPROVE or REJECT');
+    }
+
+    const employee = await this.prisma.employee.findUnique({
+      where: { id: targetEmployeeId },
+    });
+    if (!employee) {
+      throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
+    }
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && employee.companyId !== user.companyId) {
+      throw new ForbiddenException('You cannot modify an employee from another company');
+    }
+    if (!employee.faceEnrolledAt) {
+      throw new BadRequestException('Employee has no enrolled face photo to review');
+    }
+
+    if (decision === 'APPROVE') {
+      await this.prisma.employee.update({
+        where: { id: employee.id },
+        data: { faceEnrollmentStatus: 'APPROVED' } as any,
+      });
+      await this.prisma.auditLog?.create?.({
+        data: {
+          companyId: employee.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'EMPLOYEE_FACE_ENROLLMENT_APPROVED',
+          entityName: 'Employee',
+          entityId: employee.id,
+          afterJson: JSON.stringify({ facePhotoUrl: employee.facePhotoUrl, faceEnrollmentStatus: 'APPROVED' }),
+          reason: remarks?.trim() || 'HR approved self-enrolled face reference photo',
+        },
+      });
+      return {
+        message: 'Face reference photo approved for attendance matching.',
+        faceEnrolled: true,
+        faceEnrollmentStatus: 'APPROVED',
+      };
+    }
+
+    const oldPhotoUrl = employee.facePhotoUrl;
+    await this.prisma.employee.update({
+      where: { id: employee.id },
+      data: {
+        facePhotoUrl: null,
+        faceDescriptor: null,
+        faceEnrolledAt: null,
+        faceEnrollmentStatus: 'REJECTED',
+      } as any,
+    });
+    if (oldPhotoUrl && oldPhotoUrl.startsWith('/uploads/faces/')) {
+      const oldName = path.basename(oldPhotoUrl);
+      const oldFile = path.resolve(process.cwd(), 'uploads', 'faces', oldName);
+      await fs.promises.unlink(oldFile).catch(() => undefined);
+    }
+
+    await this.prisma.auditLog?.create?.({
+      data: {
+        companyId: employee.companyId,
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'EMPLOYEE_FACE_ENROLLMENT_REJECTED',
+        entityName: 'Employee',
+        entityId: employee.id,
+        beforeJson: JSON.stringify({ facePhotoUrl: oldPhotoUrl }),
+        afterJson: JSON.stringify({ faceEnrollmentStatus: 'REJECTED' }),
+        reason: remarks?.trim() || 'HR rejected self-enrolled face photo; employee must re-enroll',
+      },
+    });
+
+    return {
+      message: 'Face reference rejected and cleared. Employee must capture a new clear selfie.',
+      faceEnrolled: false,
+      faceEnrollmentStatus: 'REJECTED',
     };
   }
 

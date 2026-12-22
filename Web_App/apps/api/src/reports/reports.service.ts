@@ -267,24 +267,36 @@ export class ReportsService {
       'Remarks',
     ];
 
+    const escapeCsvCell = (value: unknown): string => {
+      let str = String(value ?? '');
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = "'" + str;
+      }
+      return `"${str.replace(/"/g, '""')}"`;
+    };
+
     const rows = records.map((r) => [
-      r.employee.employeeCode,
-      `"${r.employee.firstName} ${r.employee.lastName}"`,
-      `"${r.employee.department?.name || 'N/A'}"`,
-      r.date.toISOString().split('T')[0],
-      r.status,
-      r.firstCheckIn
-        ? `"${r.firstCheckIn.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}"`
-        : 'N/A',
-      r.lastCheckOut
-        ? `"${r.lastCheckOut.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}"`
-        : 'N/A',
-      r.isLate ? 'LATE' : 'ON_TIME',
-      r.lateMinutes,
-      r.totalWorkMinutes,
-      `"${r.remarks || ''}"`,
+      escapeCsvCell(r.employee.employeeCode),
+      escapeCsvCell(`${r.employee.firstName} ${r.employee.lastName}`),
+      escapeCsvCell(r.employee.department?.name || 'N/A'),
+      escapeCsvCell(r.date.toISOString().split('T')[0]),
+      escapeCsvCell(r.status),
+      escapeCsvCell(
+        r.firstCheckIn
+          ? r.firstCheckIn.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })
+          : 'N/A',
+      ),
+      escapeCsvCell(
+        r.lastCheckOut
+          ? r.lastCheckOut.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })
+          : 'N/A',
+      ),
+      escapeCsvCell(r.isLate ? 'LATE' : 'ON_TIME'),
+      escapeCsvCell(r.lateMinutes),
+      escapeCsvCell(r.totalWorkMinutes),
+      escapeCsvCell(r.remarks || ''),
     ]);
 
-    return [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
+    return [headers.map(escapeCsvCell).join(','), ...rows.map((row) => row.join(','))].join('\n');
   }
 }

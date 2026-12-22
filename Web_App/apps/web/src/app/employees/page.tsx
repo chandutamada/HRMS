@@ -445,6 +445,7 @@ export default function EmployeesPage() {
               ...prev,
               facePhotoUrl: res?.facePhotoUrl || prev.facePhotoUrl,
               faceEnrolled: true,
+              faceEnrollmentStatus: res?.faceEnrollmentStatus || 'APPROVED',
               faceEnrolledAt: res?.faceEnrolledAt || new Date().toISOString(),
             }
           : prev,
@@ -472,6 +473,27 @@ export default function EmployeesPage() {
       );
     } catch (err: any) {
       alert(err?.message || 'Failed to review reclassification');
+    }
+  };
+
+  const handleReviewFaceEnrollment = async (decision: 'APPROVE' | 'REJECT') => {
+    if (!editingEmp) return;
+    try {
+      const res: any = await api.post(`/employees/${editingEmp.id}/face/review`, { decision });
+      setEditingEmp((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              faceEnrolled: decision === 'APPROVE',
+              faceEnrollmentStatus: decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+              facePhotoUrl: decision === 'APPROVE' ? prev.facePhotoUrl : null,
+            }
+          : prev,
+      );
+      setFaceMsg(res?.message || (decision === 'APPROVE' ? 'Face reference approved.' : 'Face reference rejected.'));
+      await fetchEmployees();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to review face enrollment');
     }
   };
 
@@ -966,10 +988,18 @@ export default function EmployeesPage() {
                               <span>{emp.firstName} {emp.lastName}</span>
                               {emp.faceEnrolled && (
                                 <span
-                                  className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[9px] font-semibold"
-                                  title="Face reference photo enrolled"
+                                  className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold ${
+                                    emp.faceEnrollmentStatus === 'PENDING'
+                                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                      : 'bg-purple-50 text-purple-700 border-purple-200'
+                                  }`}
+                                  title={
+                                    emp.faceEnrollmentStatus === 'PENDING'
+                                      ? 'Mobile self-enrolled face awaiting HR review'
+                                      : 'Face reference photo enrolled'
+                                  }
                                 >
-                                  Face ID
+                                  {emp.faceEnrollmentStatus === 'PENDING' ? 'Face Pending HR' : 'Face ID'}
                                 </span>
                               )}
                             </div>
@@ -1396,26 +1426,58 @@ export default function EmployeesPage() {
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-purple-900">Face Enrolment (for facial check-in)</span>
                   {editingEmp?.faceEnrolled && (
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
-                      Locked (HR can replace)
+                    <span
+                      className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${
+                        editingEmp?.faceEnrollmentStatus === 'PENDING'
+                          ? 'bg-amber-50 text-amber-700 border-amber-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      {editingEmp?.faceEnrollmentStatus === 'PENDING'
+                        ? 'Pending HR Approval'
+                        : 'Locked (HR can replace)'}
                     </span>
                   )}
                 </div>
                 {editingEmp?.facePhotoUrl && (
-                  <div className="flex items-center gap-3 p-2 rounded-lg bg-white border border-purple-100">
-                    <img
-                      src={resolveApiUrl(editingEmp.facePhotoUrl)}
-                      alt="Enrolled face reference"
-                      className="h-12 w-12 rounded-lg object-cover border border-purple-200 shrink-0"
-                    />
-                    <div className="text-[11px] text-slate-600 leading-snug">
-                      <p className="font-semibold text-slate-800">Active Reference Photo</p>
-                      {editingEmp?.faceEnrolledAt && (
-                        <p className="text-slate-500">
-                          Enrolled: {new Date(editingEmp.faceEnrolledAt).toLocaleString()}
+                  <div className="flex items-center justify-between gap-3 p-2 rounded-lg bg-white border border-purple-100">
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={resolveApiUrl(editingEmp.facePhotoUrl)}
+                        alt="Enrolled face reference"
+                        className="h-12 w-12 rounded-lg object-cover border border-purple-200 shrink-0"
+                      />
+                      <div className="text-[11px] text-slate-600 leading-snug">
+                        <p className="font-semibold text-slate-800">
+                          {editingEmp?.faceEnrollmentStatus === 'PENDING'
+                            ? 'Self-Enrolled Photo (Review Required)'
+                            : 'Active Reference Photo'}
                         </p>
-                      )}
+                        {editingEmp?.faceEnrolledAt && (
+                          <p className="text-slate-500">
+                            Enrolled: {new Date(editingEmp.faceEnrolledAt).toLocaleString()}
+                          </p>
+                        )}
+                      </div>
                     </div>
+                    {editingEmp?.faceEnrollmentStatus === 'PENDING' && (
+                      <div className="flex gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleReviewFaceEnrollment('APPROVE')}
+                          className="px-2.5 py-1 bg-emerald-600 text-white rounded-lg text-[11px] font-semibold hover:bg-emerald-700"
+                        >
+                          Approve Face
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReviewFaceEnrollment('REJECT')}
+                          className="px-2.5 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-[11px] font-semibold hover:bg-rose-100"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
                 <div className="flex items-center gap-2">

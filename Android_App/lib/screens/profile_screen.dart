@@ -29,6 +29,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   late Map<String, dynamic> _userData;
   String? _avatarUrl;
   String? _facePhotoUrl;
+  String _faceEnrollmentStatus = 'APPROVED';
   bool _faceEnrolled = false;
   bool _isUploading = false;
   bool _isEnrollingFace = false;
@@ -40,6 +41,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final emp = _userData['employee'] as Map<String, dynamic>?;
     _avatarUrl = emp?['avatarUrl']?.toString() ?? _userData['avatarUrl']?.toString();
     _facePhotoUrl = emp?['facePhotoUrl']?.toString();
+    _faceEnrollmentStatus = emp?['faceEnrollmentStatus']?.toString() ?? 'APPROVED';
     _faceEnrolled = emp?['faceEnrolled'] == true || emp?['faceEnrolledAt'] != null;
     _fetchLatestProfile();
   }
@@ -59,6 +61,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
             if (emp['facePhotoUrl'] != null) {
               _facePhotoUrl = emp['facePhotoUrl'].toString();
             }
+            _faceEnrollmentStatus = emp['faceEnrollmentStatus']?.toString() ?? 'APPROVED';
             _faceEnrolled = emp['faceEnrolled'] == true || emp['faceEnrolledAt'] != null;
           }
         });
@@ -81,7 +84,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         employeeName: fullName.isEmpty ? 'Employee' : fullName,
         employeeCode: empCode.isEmpty ? 'EMP' : empCode,
         title: 'One-Time Face Setup',
-        promptText: 'Take one clear front selfie. Once enrolled, only HR can update or reset it.',
+        promptText: 'Take one clear front selfie. Once enrolled, HR reviews it and only HR can replace it.',
       ),
     );
     if (captured == null || !mounted) return;
@@ -96,14 +99,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
       if (mounted) {
         setState(() {
           _faceEnrolled = true;
+          _faceEnrollmentStatus = result?['faceEnrollmentStatus']?.toString() ?? 'PENDING';
           if (result?['facePhotoUrl'] != null) {
             _facePhotoUrl = result!['facePhotoUrl'].toString();
           }
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Face photo enrolled & uploaded to HR portal!'),
-            backgroundColor: Color(0xFF16A34A),
+          SnackBar(
+            content: Text(
+              _faceEnrollmentStatus == 'PENDING'
+                  ? 'Face photo uploaded & awaiting HR approval!'
+                  : 'Face photo enrolled & uploaded to HR portal!',
+            ),
+            backgroundColor: const Color(0xFF16A34A),
           ),
         );
       }
@@ -598,11 +606,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 _buildInfoSection('SECURITY & CREDENTIALS', [
                   _buildNavTile(
                     _faceEnrolled ? Icons.verified_user_rounded : Icons.face_retouching_natural_rounded,
-                    _faceEnrolled ? 'Face ID Enrolled & Locked' : 'Enroll Face Photo (1-Time)',
+                    _faceEnrolled
+                        ? (_faceEnrollmentStatus == 'PENDING'
+                            ? 'Face Photo Pending HR Approval'
+                            : 'Face ID Enrolled & Locked')
+                        : 'Enroll Face Photo (1-Time)',
                     _isEnrollingFace
                         ? 'Uploading & verifying face photo...'
                         : _faceEnrolled
-                            ? 'Active on HR portal • Contact HR to update'
+                            ? (_faceEnrollmentStatus == 'PENDING'
+                                ? 'Uploaded • Awaiting HR verification on web portal'
+                                : 'Active on HR portal • Contact HR to update')
                             : 'Tap to capture front selfie for instant punch-in',
                     _faceEnrolled || _isEnrollingFace ? () {} : _enrollMyFacePhoto,
                   ),
