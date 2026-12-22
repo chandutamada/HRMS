@@ -10,10 +10,15 @@ import {
   Users,
   Eye,
   CheckCircle2,
+  Trash2,
 } from 'lucide-react';
 
 export default function CircularsPage() {
   const { user, activeCompany, companies } = useAuth();
+  const isHr = Boolean(
+    user?.isSuperAdmin ||
+      user?.roles?.some((r: string) => ['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER'].includes(r)),
+  );
   const [circulars, setCirculars] = useState<any[]>([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
@@ -80,24 +85,47 @@ export default function CircularsPage() {
     }
   };
 
+  const handleDeleteCircular = async (c: any) => {
+    if (!confirm(`Delete circular "${c.title}"? This will also remove its notifications for employees.`)) {
+      return;
+    }
+    try {
+      await api.delete(`/circulars/${c.id}`);
+      fetchCirculars();
+    } catch (err: any) {
+      alert(err.message || 'Failed to delete circular');
+    }
+  };
+
+  const handleAcknowledge = async (id: string) => {
+    try {
+      await api.post(`/circulars/${id}/acknowledge`, {});
+      fetchCirculars();
+    } catch (err: any) {
+      alert(err.message || 'Failed to acknowledge circular');
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-900 tracking-tight">Company Circulars & Announcements</h1>
+          <h1 className="text-xl font-bold text-slate-900 tracking-tight">Company Circulars &amp; Announcements</h1>
           <p className="text-xs text-slate-500">
-            Target circulars by company checkboxes (SUPERBEE, GTIDS, CUTMAP) and monitor employee acknowledgements.
+            Official HR circulars, company announcements, and employee acknowledgement tracking.
           </p>
         </div>
 
-        <button
-          onClick={() => setShowCreateModal(true)}
-          className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white shadow-md hover:bg-emerald-500 transition"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Publish Circular</span>
-        </button>
+        {isHr && (
+          <button
+            onClick={() => setShowCreateModal(true)}
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white shadow-md hover:bg-emerald-500 transition"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Publish Circular</span>
+          </button>
+        )}
       </div>
 
       {/* Circulars List */}
@@ -133,16 +161,45 @@ export default function CircularsPage() {
               {c.content}
             </p>
 
-            <div className="flex items-center justify-between border-t border-slate-100 pt-3 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
               <span>Published: {new Date(c.createdAt).toLocaleDateString()}</span>
 
-              <button
-                onClick={() => handleViewStats(c.id)}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:text-emerald-700"
-              >
-                <Users className="h-3.5 w-3.5" />
-                <span>View Acknowledgement Stats ({c._count?.acknowledgements || 0})</span>
-              </button>
+              <div className="flex items-center gap-3">
+                {c.requiresAcknowledgement && !c.isAcknowledged && (
+                  <button
+                    onClick={() => handleAcknowledge(c.id)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>Acknowledge</span>
+                  </button>
+                )}
+                {c.requiresAcknowledgement && c.isAcknowledged && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Acknowledged
+                  </span>
+                )}
+                {isHr && (
+                  <>
+                    <button
+                      onClick={() => handleViewStats(c.id)}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:text-emerald-700"
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      <span>View Acknowledgement Stats ({c._count?.acknowledgements || 0})</span>
+                    </button>
+                    <button
+                      onClick={() => handleDeleteCircular(c)}
+                      title="Delete circular"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete</span>
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
         ))}

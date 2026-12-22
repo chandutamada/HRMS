@@ -18,6 +18,7 @@ import {
   Calendar,
   Sparkles,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 
 interface FeedItem {
@@ -45,6 +46,10 @@ interface ThoughtItem {
 
 export default function NotificationsPage() {
   const { user, activeCompany } = useAuth();
+  const isHr = Boolean(
+    user?.isSuperAdmin ||
+      user?.roles?.some((r: string) => ['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER'].includes(r)),
+  );
 
   // State
   const [feed, setFeed] = useState<FeedItem[]>([]);
@@ -173,6 +178,26 @@ export default function NotificationsPage() {
     }
   };
 
+  const handleDeleteFeedItem = async (item: FeedItem) => {
+    if (!confirm(`Delete "${item.title}" for all employees?`)) return;
+    try {
+      await api.delete(`/notifications/feed/${item.id}`);
+      loadAll();
+    } catch (err: any) {
+      alert(err.message || 'Failed to delete announcement');
+    }
+  };
+
+  const handleDeleteThought = async () => {
+    if (!confirm('Clear Thought of the Day?')) return;
+    try {
+      await api.delete('/notifications/thought');
+      setThought(null);
+    } catch (err: any) {
+      alert(err.message || 'Failed to delete thought of the day');
+    }
+  };
+
   // Helper for border and icon styling
   const getTypeStyles = (type: string) => {
     switch (type) {
@@ -250,15 +275,26 @@ export default function NotificationsPage() {
                 <Lightbulb className="h-6 w-6" />
               </div>
               <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex items-center justify-between mb-1.5 gap-2">
                   <span className="text-[11px] uppercase tracking-wider font-bold text-amber-300">
                     Thought of the Day
                   </span>
-                  {thought?.date && (
-                    <span className="text-[10px] text-slate-300 bg-white/10 px-2 py-0.5 rounded-md">
-                      {thought.date}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {thought?.date && (
+                      <span className="text-[10px] text-slate-300 bg-white/10 px-2 py-0.5 rounded-md">
+                        {thought.date}
+                      </span>
+                    )}
+                    {isHr && thought?.thought && (
+                      <button
+                        onClick={handleDeleteThought}
+                        title="Delete Thought of the Day"
+                        className="rounded-lg bg-rose-500/20 hover:bg-rose-500/40 text-rose-200 p-1 transition"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {thought?.thought ? (
@@ -275,12 +311,14 @@ export default function NotificationsPage() {
                 ) : (
                   <div className="space-y-2">
                     <p className="text-xs text-slate-300">No thought of the day set for today.</p>
-                    <button
-                      onClick={() => setShowThoughtModal(true)}
-                      className="rounded-xl bg-white/20 hover:bg-white/30 text-white px-3.5 py-1.5 text-xs font-semibold backdrop-blur-sm transition"
-                    >
-                      Set Today's Thought
-                    </button>
+                    {isHr && (
+                      <button
+                        onClick={() => setShowThoughtModal(true)}
+                        className="rounded-xl bg-white/20 hover:bg-white/30 text-white px-3.5 py-1.5 text-xs font-semibold backdrop-blur-sm transition"
+                      >
+                        Set Today's Thought
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -291,13 +329,15 @@ export default function NotificationsPage() {
           <div className="flex items-center justify-between pt-2">
             <h2 className="text-sm font-bold text-slate-900 tracking-tight">Live Organization Feed</h2>
             <div className="flex items-center gap-2">
-              <button
-                onClick={() => setShowPostModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-blue-500 transition"
-              >
-                <Megaphone className="h-3.5 w-3.5" />
-                <span>Post Announcement</span>
-              </button>
+              {isHr && (
+                <button
+                  onClick={() => setShowPostModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-blue-500 transition"
+                >
+                  <Megaphone className="h-3.5 w-3.5" />
+                  <span>Post Announcement</span>
+                </button>
+              )}
 
               <button
                 onClick={loadAll}
@@ -315,9 +355,11 @@ export default function NotificationsPage() {
               <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-slate-400 shadow-sm">
                 <BellOff className="mx-auto h-10 w-10 text-slate-300 mb-2" />
                 <p className="text-xs font-semibold text-slate-600">No notifications or announcements yet.</p>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Click "Post Announcement" to broadcast news, alerts, or greetings to all employees.
-                </p>
+                {isHr && (
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Click "Post Announcement" to broadcast news, alerts, or greetings to all employees.
+                  </p>
+                )}
               </div>
             ) : (
               feed.map((item) => {
@@ -357,15 +399,26 @@ export default function NotificationsPage() {
                         </p>
                       </div>
 
-                      {!item.is_read && (
-                        <button
-                          onClick={() => handleMarkRead(item.id)}
-                          title="Mark as read"
-                          className="rounded-lg p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 transition"
-                        >
-                          <Check className="h-4 w-4" />
-                        </button>
-                      )}
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!item.is_read && (
+                          <button
+                            onClick={() => handleMarkRead(item.id)}
+                            title="Mark as read"
+                            className="rounded-lg p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 transition"
+                          >
+                            <Check className="h-4 w-4" />
+                          </button>
+                        )}
+                        {isHr && (
+                          <button
+                            onClick={() => handleDeleteFeedItem(item)}
+                            title="Delete for all employees"
+                            className="rounded-lg p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
@@ -416,39 +469,41 @@ export default function NotificationsPage() {
             </div>
           </div>
 
-          {/* Quick Actions Card */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3.5">
-            <div className="flex items-center gap-2 text-xs font-bold text-slate-800 border-b border-slate-100 pb-3">
-              <Sliders className="h-4 w-4 text-slate-600" />
-              <span>Quick Actions</span>
+          {/* Quick Actions Card (HR/Admin Only) */}
+          {isHr && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800 border-b border-slate-100 pb-3">
+                <Sliders className="h-4 w-4 text-slate-600" />
+                <span>Quick Actions (HR Only)</span>
+              </div>
+
+              <div className="space-y-2.5">
+                <button
+                  onClick={() => setShowThoughtModal(true)}
+                  className="w-full flex items-center gap-2.5 rounded-xl border border-blue-200 bg-blue-50/50 hover:bg-blue-100/60 p-2.5 text-xs font-semibold text-blue-700 transition"
+                >
+                  <Lightbulb className="h-4 w-4 text-blue-600" />
+                  <span>Set Thought of the Day</span>
+                </button>
+
+                <button
+                  onClick={handleSendBirthdayGreetings}
+                  className="w-full flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/50 hover:bg-emerald-100/60 p-2.5 text-xs font-semibold text-emerald-700 transition"
+                >
+                  <Cake className="h-4 w-4 text-emerald-600" />
+                  <span>Send Birthday Greetings</span>
+                </button>
+
+                <button
+                  onClick={() => setShowPostModal(true)}
+                  className="w-full flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 p-2.5 text-xs font-semibold text-slate-700 transition"
+                >
+                  <Megaphone className="h-4 w-4 text-slate-600" />
+                  <span>Post Announcement</span>
+                </button>
+              </div>
             </div>
-
-            <div className="space-y-2.5">
-              <button
-                onClick={() => setShowThoughtModal(true)}
-                className="w-full flex items-center gap-2.5 rounded-xl border border-blue-200 bg-blue-50/50 hover:bg-blue-100/60 p-2.5 text-xs font-semibold text-blue-700 transition"
-              >
-                <Lightbulb className="h-4 w-4 text-blue-600" />
-                <span>Set Thought of the Day</span>
-              </button>
-
-              <button
-                onClick={handleSendBirthdayGreetings}
-                className="w-full flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/50 hover:bg-emerald-100/60 p-2.5 text-xs font-semibold text-emerald-700 transition"
-              >
-                <Cake className="h-4 w-4 text-emerald-600" />
-                <span>Send Birthday Greetings</span>
-              </button>
-
-              <button
-                onClick={() => setShowPostModal(true)}
-                className="w-full flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 p-2.5 text-xs font-semibold text-slate-700 transition"
-              >
-                <Megaphone className="h-4 w-4 text-slate-600" />
-                <span>Post Announcement</span>
-              </button>
-            </div>
-          </div>
+          )}
         </div>
       </div>
 

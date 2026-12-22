@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Post,
+  Delete,
   Body,
   Param,
   UseGuards,
@@ -48,5 +49,12 @@ export class CircularsController {
   @ApiOperation({ summary: 'Get circular acknowledgement statistics' })
   getStats(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
     return this.circularsService.getStats(id, user);
+  }
+
+  @Delete(':id')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Delete a published circular and its notifications (HR/Admin)' })
+  remove(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.circularsService.remove(id, user);
   }
 }

@@ -334,6 +334,16 @@ export class OfficesService {
   }
 
   async assignEmployees(officeId: string, employeeIds: string[], user: AuthenticatedUser) {
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const isHr = Boolean(
+      isSuperAdmin ||
+        user.roles?.includes('HR_ADMIN') ||
+        user.roles?.includes('HR_MANAGER'),
+    );
+    if (!isHr) {
+      throw new ForbiddenException('Only HR admins can assign employees to office locations');
+    }
+
     const office = await this.prisma.officeLocation.findUnique({
       where: { id: officeId },
     });
@@ -341,7 +351,6 @@ export class OfficesService {
       throw new NotFoundException('Office location not found');
     }
 
-    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
     if (!isSuperAdmin && office.companyId !== user.companyId) {
       throw new ForbiddenException('Cannot assign employees to an office in another company');
     }

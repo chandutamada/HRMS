@@ -297,7 +297,7 @@ export class EmployeesService {
     });
 
     if (existingUser) {
-      throw new ConflictException(`User with email ${dto.email} already exists`);
+      throw new ConflictException('This email cannot be used');
     }
 
     const initialPassword =
@@ -1309,14 +1309,65 @@ export class EmployeesService {
       });
 
       if (emp.userId) {
-        await tx.user.update({
-          where: { id: emp.userId },
-          data: { status: isDeactivating ? 'INACTIVE' : 'ACTIVE' },
-        });
         if (isDeactivating) {
+          const shouldInactivateUser = emp.user?.status === 'ACTIVE' || !emp.user?.status;
+          if (shouldInactivateUser) {
+            await tx.user.update({
+              where: { id: emp.userId },
+              data: { status: 'INACTIVE' },
+            });
+          }
           await tx.refreshToken?.updateMany?.({
             where: { userId: emp.userId, isRevoked: false },
             data: { isRevoked: true },
+          });
+          await tx.auditLog?.create?.({
+            data: {
+              companyId: emp.companyId,
+              actorId: user.id,
+              actorEmail: user.email,
+              action: 'EMPLOYEE_DEACTIVATED',
+              entityName: 'Employee',
+              entityId: id,
+              afterJson: JSON.stringify({ autoDeactivatedUser: shouldInactivateUser }),
+              reason: 'Employee marked TERMINATED',
+            },
+          });
+        } else if (emp.user?.status === 'INACTIVE') {
+          // Only restore login access if the employee deactivation toggle originally set it INACTIVE
+          const lastToggleLog = await tx.auditLog?.findFirst?.({
+            where: {
+              entityName: 'Employee',
+              entityId: id,
+              action: { in: ['EMPLOYEE_DEACTIVATED', 'EMPLOYEE_REACTIVATED'] },
+            },
+            orderBy: { createdAt: 'desc' },
+          });
+          let wasAutoDeactivated = false;
+          if (lastToggleLog?.action === 'EMPLOYEE_DEACTIVATED' && lastToggleLog.afterJson) {
+            try {
+              wasAutoDeactivated = JSON.parse(lastToggleLog.afterJson)?.autoDeactivatedUser === true;
+            } catch {
+              wasAutoDeactivated = false;
+            }
+          }
+          if (wasAutoDeactivated) {
+            await tx.user.update({
+              where: { id: emp.userId },
+              data: { status: 'ACTIVE' },
+            });
+          }
+          await tx.auditLog?.create?.({
+            data: {
+              companyId: emp.companyId,
+              actorId: user.id,
+              actorEmail: user.email,
+              action: 'EMPLOYEE_REACTIVATED',
+              entityName: 'Employee',
+              entityId: id,
+              afterJson: JSON.stringify({ restoredUserAccess: wasAutoDeactivated }),
+              reason: 'Employee reactivated to FULL_TIME',
+            },
           });
         }
       }

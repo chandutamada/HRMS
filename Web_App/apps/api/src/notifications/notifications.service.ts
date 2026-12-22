@@ -1,21 +1,17 @@
-import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  Optional,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { AuthenticatedUser } from '../common/decorators/current-user.decorator';
 import { NotificationType } from '@prisma/client';
+import { CreateFeedDto, SaveThoughtDto } from './dto/notification.dto';
 
-export interface CreateFeedDto {
-  type: 'announcement' | 'info' | 'alert' | 'birthday' | 'system';
-  title: string;
-  message: string;
-  expires_at?: string | null;
-}
-
-export interface SaveThoughtDto {
-  date: string;
-  thought: string;
-  author?: string | null;
-}
+export { CreateFeedDto, SaveThoughtDto };
 
 @Injectable()
 export class NotificationsService {
@@ -112,12 +108,25 @@ export class NotificationsService {
     });
   }
 
+  private assertHrOrSuperAdmin(user: AuthenticatedUser) {
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    const isHr = Boolean(
+      isSuperAdmin ||
+        user.roles?.includes('HR_ADMIN') ||
+        user.roles?.includes('HR_MANAGER'),
+    );
+    if (!isHr) {
+      throw new ForbiddenException('Only HR admins can manage company announcements and thought of the day');
+    }
+    return isSuperAdmin;
+  }
+
   async postFeed(dto: CreateFeedDto, user: AuthenticatedUser) {
-    if (!dto.title || !dto.message) {
+    const isSuperAdmin = this.assertHrOrSuperAdmin(user);
+    if (!dto.title?.trim() || !dto.message?.trim()) {
       throw new BadRequestException('Title and message are required');
     }
 
-    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
     const companyId = isSuperAdmin ? user.activeCompanyId || user.companyId || null : user.companyId;
     if (!isSuperAdmin && !companyId) {
       throw new BadRequestException('Company context required to post feed');
@@ -180,6 +189,72 @@ export class NotificationsService {
         created_at: new Date().toISOString(),
       },
     };
+  }
+
+  async deleteFeedItem(id: string, user: AuthenticatedUser) {
+    const isSuperAdmin = this.assertHrOrSuperAdmin(user);
+    const notif = await this.prisma.notification.findUnique({ where: { id } });
+    if (!notif) {
+      throw new NotFoundException('Announcement or feed item not found');
+    }
+    if (!isSuperAdmin && notif.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot delete announcement from another company');
+    }
+
+    const deletedCount = await this.prisma.$transaction(async (tx) => {
+      let count = 0;
+      if (notif.referenceId && notif.referenceId.startsWith('feed:')) {
+        const res = await tx.notification.deleteMany({
+          where: {
+            companyId: notif.companyId,
+            title: notif.title,
+            message: notif.message,
+            referenceId: notif.referenceId,
+            createdAt: {
+              gte: new Date(notif.createdAt.getTime() - 10000),
+              lte: new Date(notif.createdAt.getTime() + 10000),
+            },
+          },
+        });
+        count = res.count;
+      } else {
+        await tx.notification.delete({ where: { id } });
+        count = 1;
+      }
+
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: notif.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'FEED_ITEM_DELETED',
+          entityName: 'Notification',
+          entityId: id,
+          beforeJson: JSON.stringify({
+            id: notif.id,
+            title: notif.title,
+            referenceId: notif.referenceId,
+          }),
+          reason: 'HR deleted feed announcement/birthday/alert broadcast',
+        },
+      });
+      return count;
+    });
+
+    if (this.trackingGateway) {
+      try {
+        if (notif.companyId) {
+          this.trackingGateway.server
+            ?.to(`company:${notif.companyId}`)
+            .to('hr:super_admin')
+            .emit('feed:deleted', { id });
+        } else {
+          this.trackingGateway.server?.to('hr:super_admin').emit('feed:deleted', { id });
+        }
+      } catch (_) {}
+    }
+
+    return { success: true, deletedId: id, deletedCount };
   }
 
   async getBirthdays(user: AuthenticatedUser) {
@@ -258,11 +333,14 @@ export class NotificationsService {
   }
 
   async saveThought(dto: SaveThoughtDto, user: AuthenticatedUser) {
-    if (!dto.thought) {
+    const isSuperAdmin = this.assertHrOrSuperAdmin(user);
+    if (!dto.thought?.trim()) {
       throw new BadRequestException('Thought text is required');
     }
 
-    const companyId = user.companyId || null;
+    const companyId = isSuperAdmin
+      ? user.activeCompanyId || user.companyId || null
+      : user.companyId || null;
     const existing = await this.prisma.applicationSetting.findFirst({
       where: {
         key: 'thought_of_the_day',
@@ -314,6 +392,47 @@ export class NotificationsService {
       author: dto.author,
       date: dto.date,
     };
+  }
+
+  async deleteThought(user: AuthenticatedUser) {
+    const isSuperAdmin = this.assertHrOrSuperAdmin(user);
+    const companyId = isSuperAdmin
+      ? user.activeCompanyId || user.companyId || null
+      : user.companyId || null;
+
+    const deleted = await this.prisma.applicationSetting.deleteMany({
+      where: {
+        key: 'thought_of_the_day',
+        companyId,
+      },
+    });
+
+    await this.prisma.auditLog?.create?.({
+      data: {
+        companyId,
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'THOUGHT_DELETED',
+        entityName: 'ApplicationSetting',
+        entityId: 'thought_of_the_day',
+        reason: 'HR cleared Thought of the Day',
+      },
+    });
+
+    if (this.trackingGateway) {
+      try {
+        if (companyId) {
+          this.trackingGateway.server
+            ?.to(`company:${companyId}`)
+            .to('hr:super_admin')
+            .emit('thought:update', null);
+        } else {
+          this.trackingGateway.server?.to('hr:super_admin').emit('thought:update', null);
+        }
+      } catch (_) {}
+    }
+
+    return { success: true, deletedCount: deleted.count };
   }
 
   async markAsRead(id: string, user: AuthenticatedUser) {

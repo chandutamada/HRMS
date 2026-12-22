@@ -4,23 +4,23 @@ import {
   Post,
   Put,
   Patch,
+  Delete,
   Param,
   Body,
   Query,
   UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
-import {
-  NotificationsService,
-  CreateFeedDto,
-  SaveThoughtDto,
-} from './notifications.service';
+import { NotificationsService } from './notifications.service';
+import { CreateFeedDto, SaveThoughtDto } from './dto/notification.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../common/guards/roles.guard';
+import { Roles } from '../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../common/decorators/current-user.decorator';
 
 @ApiTags('Notifications & Live Feed')
 @Controller('notifications')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @ApiBearerAuth()
 export class NotificationsController {
   constructor(private readonly notificationsService: NotificationsService) {}
@@ -41,9 +41,17 @@ export class NotificationsController {
   }
 
   @Post('feed')
-  @ApiOperation({ summary: 'Post a new company announcement or greeting' })
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Post a new company announcement, alert, or birthday greeting (HR/Admin)' })
   postFeed(@Body() dto: CreateFeedDto, @CurrentUser() user: AuthenticatedUser) {
     return this.notificationsService.postFeed(dto, user);
+  }
+
+  @Delete('feed/:id')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Delete a company announcement, alert, or birthday greeting (HR/Admin)' })
+  deleteFeedItem(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.notificationsService.deleteFeedItem(id, user);
   }
 
   @Get('birthdays')
@@ -59,9 +67,17 @@ export class NotificationsController {
   }
 
   @Post('thought')
-  @ApiOperation({ summary: 'Save Thought of the Day' })
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Save Thought of the Day (HR/Admin)' })
   saveThought(@Body() dto: SaveThoughtDto, @CurrentUser() user: AuthenticatedUser) {
     return this.notificationsService.saveThought(dto, user);
+  }
+
+  @Delete('thought')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
+  @ApiOperation({ summary: 'Delete/clear Thought of the Day (HR/Admin)' })
+  deleteThought(@CurrentUser() user: AuthenticatedUser) {
+    return this.notificationsService.deleteThought(user);
   }
 
   @Get('unread-count')

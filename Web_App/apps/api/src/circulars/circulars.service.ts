@@ -241,4 +241,60 @@ export class CircularsService {
       acknowledgements: circular.acknowledgements,
     };
   }
+
+  async remove(id: string, user: AuthenticatedUser) {
+    const circular = await this.prisma.circular.findUnique({
+      where: { id },
+      include: { targetCompanies: true },
+    });
+    if (!circular) {
+      throw new NotFoundException('Circular not found');
+    }
+
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    if (!isSuperAdmin) {
+      const targetIds = circular.targetCompanies.map((tc) => tc.companyId);
+      const unauthorized =
+        !user.companyId ||
+        targetIds.length === 0 ||
+        targetIds.some((cid) => cid !== user.companyId);
+      if (unauthorized) {
+        throw new ForbiddenException('You can only delete circulars scoped strictly to your company');
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.notification.deleteMany({
+        where: {
+          type: NotificationType.CIRCULAR,
+          referenceId: id,
+        },
+      });
+      await tx.circular.delete({ where: { id } });
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: user.companyId || circular.targetCompanies[0]?.companyId || null,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'CIRCULAR_DELETED',
+          entityName: 'Circular',
+          entityId: id,
+          beforeJson: JSON.stringify({ id: circular.id, title: circular.title }),
+          reason: 'HR deleted circular',
+        },
+      });
+    });
+
+    if (this.trackingGateway) {
+      try {
+        let room = this.trackingGateway.server?.to('hr:super_admin');
+        for (const tc of circular.targetCompanies) {
+          room = room?.to(`company:${tc.companyId}`);
+        }
+        room?.emit('circular:deleted', { id });
+      } catch (_) {}
+    }
+
+    return { success: true, deletedId: id };
+  }
 }

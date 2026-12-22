@@ -83,8 +83,9 @@ export class OfficesController {
   }
 
   @Post(':id/assign-me')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @ApiOperation({
-    summary: 'Assign the current user/employee to this office for live geofenced attendance',
+    summary: 'Assign the current HR/Admin user employee profile to this office',
   })
   assignMe(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
     return this.officesService.assignEmployees(id, [], user);

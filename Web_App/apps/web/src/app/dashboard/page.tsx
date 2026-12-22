@@ -77,6 +77,11 @@ export default function DashboardPage() {
     return () => clearInterval(timer);
   }, []);
 
+  const isHr = Boolean(
+    user?.isSuperAdmin ||
+      user?.roles?.some((r: string) => ['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER'].includes(r)),
+  );
+
   // Fetch all live, automated real-time data from database
   const fetchLiveDashboard = useCallback(async () => {
     setIsRefreshing(true);
@@ -93,11 +98,15 @@ export default function DashboardPage() {
         holidaysRes,
         payrollRes,
       ] = await Promise.all([
-        // 1. Live Review & Attendance Counts
-        api.get<any>('/reports/dashboard-summary', { companyId: activeCompany?.id }).catch(() => null),
+        // 1. Live Review & Attendance Counts (HR only)
+        isHr
+          ? api.get<any>('/reports/dashboard-summary', { companyId: activeCompany?.id }).catch(() => null)
+          : Promise.resolve(null),
 
-        // 2. Live Today Attendance Register (Who is in, late, on time)
-        api.get<any[]>(`/attendance/daily?report_date=${todayStr}&companyId=${activeCompany?.id || ''}`).catch(() => []),
+        // 2. Live Today Attendance Register (HR only; skip for plain employees)
+        isHr
+          ? api.get<any[]>(`/attendance/daily?report_date=${todayStr}&companyId=${activeCompany?.id || ''}`).catch(() => [])
+          : Promise.resolve([]),
 
         // 3. Current User Today Punch State
         api.get<any>('/attendance/today').catch(() => null),
@@ -108,8 +117,10 @@ export default function DashboardPage() {
         // 5. Real Upcoming Holidays for Current Year
         api.get<any[]>('/calendar/holidays', { year: currentYear, companyId: activeCompany?.id }).catch(() => []),
 
-        // 6. Live Payroll & Payslip Overview
-        api.get<any>('/payroll/monthly-overview', { companyId: activeCompany?.id }).catch(() => null),
+        // 6. Live Payroll & Payslip Overview (HR only)
+        isHr
+          ? api.get<any>('/payroll/monthly-overview', { companyId: activeCompany?.id }).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
       // --- 1. Review Summary Counts ---
@@ -241,7 +252,7 @@ export default function DashboardPage() {
     } finally {
       setIsRefreshing(false);
     }
-  }, [activeCompany]);
+  }, [activeCompany, isHr]);
 
   // Initial load + background auto-refresh every 30 seconds
   useEffect(() => {

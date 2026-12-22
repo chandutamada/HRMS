@@ -34,8 +34,12 @@ import { AllExceptionsFilter } from '../common/filters/http-exception.filter';
 import { UploadsController } from '../common/controllers/uploads.controller';
 import { buildSignedActionPayload } from '../common/utils/device-attestation.util';
 import { NotificationsService } from '../notifications/notifications.service';
+import { NotificationsController } from '../notifications/notifications.controller';
+import { CreateFeedDto, SaveThoughtDto } from '../notifications/dto/notification.dto';
 import { CircularsService } from '../circulars/circulars.service';
+import { CircularsController } from '../circulars/circulars.controller';
 import { OfficesService } from '../offices/offices.service';
+import { OfficesController } from '../offices/offices.controller';
 import { CompanyIsolationGuard } from '../common/guards/company-isolation.guard';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
@@ -1265,7 +1269,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
 
     const prismaMock: any = {
       employee: {
-        findUnique: jest.fn(async () => ({ ...empRow })),
+        findUnique: jest.fn(async ({ where }: any) => (where?.id === 'emp-1' ? { ...empRow } : null)),
         update: jest.fn(async ({ data }: any) => {
           Object.assign(empRow, data);
           return { ...empRow };
@@ -1412,7 +1416,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     };
     const prismaMock: any = {
       employee: {
-        findUnique: jest.fn(async () => ({ ...empRow })),
+        findUnique: jest.fn(async ({ where }: any) => (where?.id === 'emp-1' ? { ...empRow } : null)),
         findFirst: jest.fn(async ({ where }: any) =>
           where?.companyId === 'comp-2'
             ? { id: 'emp-other', companyId: 'comp-2', employeeCode: 'GT001', email: 'a@comp2.com' }
@@ -1447,7 +1451,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     );
     expect(bulkRes.failedCount).toBe(1);
     expect(bulkRes.updatedCount).toBe(0);
-    expect(bulkRes.errors[0].error).toContain('already exists');
+    expect(bulkRes.errors[0].error).toContain('cannot be used');
   });
 
   // #4 TrackingController.receiveFieldPing rejects forged employeeId telemetry injection
@@ -1907,7 +1911,7 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
           userId: 'u-1',
           companyId: 'comp-1',
           employmentStatus: 'FULL_TIME',
-          user: { isSuperAdmin: false, roles: [{ role: { name: 'EMPLOYEE' } }] },
+          user: { isSuperAdmin: false, status: 'ACTIVE', roles: [{ role: { name: 'EMPLOYEE' } }] },
         }),
         update: jest.fn().mockResolvedValue({ id: 'emp-1', employmentStatus: 'TERMINATED' }),
       },
@@ -2009,5 +2013,120 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     });
     const overrideErrors = await validate(negOverrideDto);
     expect(overrideErrors.length).toBeGreaterThan(0);
+  });
+
+  // New Audit #1, #2, #4 + HR-only circular/announcement/birthday delete
+  it('#12 restricts notifications/feed/thought and offices/assign-me to HR, supports deleting circulars/feed/thought, and protects SUSPENDED logins on reactivation', async () => {
+    // 1) Controller @Roles checks on notifications & circulars & offices/assign-me
+    for (const method of ['postFeed', 'deleteFeedItem', 'saveThought', 'deleteThought'] as const) {
+      const roles = Reflect.getMetadata(ROLES_KEY, (NotificationsController.prototype as any)[method]);
+      expect(roles).toEqual(['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER']);
+    }
+    expect(Reflect.getMetadata(ROLES_KEY, CircularsController.prototype.remove)).toEqual([
+      'SUPER_ADMIN',
+      'HR_ADMIN',
+      'HR_MANAGER',
+    ]);
+    expect(Reflect.getMetadata(ROLES_KEY, OfficesController.prototype.assignMe)).toEqual([
+      'SUPER_ADMIN',
+      'HR_ADMIN',
+      'HR_MANAGER',
+    ]);
+
+    // Service-level role rejection for plain EMPLOYEE
+    const notifSvc = new NotificationsService({} as any);
+    const plainEmp: any = { id: 'u-emp', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] };
+    await expect(
+      notifSvc.postFeed({ type: 'alert', title: 'Phish', message: 'Click here' }, plainEmp),
+    ).rejects.toThrow(ForbiddenException);
+    await expect(
+      notifSvc.saveThought({ thought: 'Hack', date: '2026-12-22' }, plainEmp),
+    ).rejects.toThrow(ForbiddenException);
+
+    const officeSvc = new OfficesService({} as any);
+    await expect(officeSvc.assignEmployees('off-1', [], plainEmp)).rejects.toThrow(ForbiddenException);
+
+    // 2) Length limits on CreateFeedDto & SaveThoughtDto
+    const hugeFeed = plainToInstance(CreateFeedDto, {
+      type: 'announcement',
+      title: 'A'.repeat(200),
+      message: 'B'.repeat(2100),
+    });
+    expect((await validate(hugeFeed)).length).toBeGreaterThanOrEqual(2);
+    const hugeThought = plainToInstance(SaveThoughtDto, { thought: 'T'.repeat(600) });
+    expect((await validate(hugeThought)).length).toBeGreaterThan(0);
+
+    // 3) HR deleteFeedItem deletes entire broadcast group & deleteThought clears company setting
+    const createdAt = new Date('2026-12-22T09:00:00Z');
+    const delNotifPrisma: any = {
+      notification: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'n-1',
+          companyId: 'comp-1',
+          title: 'Happy Birthday! 🎂',
+          message: 'Wishing Priya a happy birthday!',
+          referenceId: 'feed:birthday',
+          createdAt,
+        }),
+        deleteMany: jest.fn().mockResolvedValue({ count: 5 }),
+      },
+      applicationSetting: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-1' }) },
+      $transaction: jest.fn(async (cb: any) => cb(delNotifPrisma)),
+    };
+    const delNotifSvc = new NotificationsService(delNotifPrisma);
+    const hrCaller: any = { id: 'hr-1', email: 'hr@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] };
+    const feedDelRes = await delNotifSvc.deleteFeedItem('n-1', hrCaller);
+    expect(feedDelRes.deletedCount).toBe(5);
+    expect(delNotifPrisma.notification.deleteMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ companyId: 'comp-1', referenceId: 'feed:birthday' }),
+      }),
+    );
+
+    const thoughtDelRes = await delNotifSvc.deleteThought(hrCaller);
+    expect(thoughtDelRes.deletedCount).toBe(1);
+
+    // Cross-company circular delete blocked; same-company succeeds & deletes notifications
+    const circPrisma: any = {
+      circular: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'circ-1',
+          title: 'Policy',
+          targetCompanies: [{ companyId: 'comp-1' }],
+        }),
+        delete: jest.fn().mockResolvedValue({ id: 'circ-1' }),
+      },
+      notification: { deleteMany: jest.fn().mockResolvedValue({ count: 3 }) },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-2' }) },
+      $transaction: jest.fn(async (cb: any) => cb(circPrisma)),
+    };
+    const circSvc = new CircularsService(circPrisma);
+    await expect(
+      circSvc.remove('circ-1', { id: 'hr-2', companyId: 'comp-2', isSuperAdmin: false, roles: ['HR_ADMIN'] } as any),
+    ).rejects.toThrow(ForbiddenException);
+    const circDelRes = await circSvc.remove('circ-1', hrCaller);
+    expect(circDelRes.deletedId).toBe('circ-1');
+    expect(circPrisma.notification.deleteMany).toHaveBeenCalled();
+
+    // 4) Reactivating a TERMINATED employee does NOT override a SUSPENDED login account
+    const suspPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-s',
+          userId: 'u-s',
+          companyId: 'comp-1',
+          employmentStatus: 'TERMINATED',
+          user: { status: 'SUSPENDED', isSuperAdmin: false, roles: [{ role: { name: 'EMPLOYEE' } }] },
+        }),
+        update: jest.fn().mockResolvedValue({ id: 'emp-s', employmentStatus: 'FULL_TIME' }),
+      },
+      user: { update: jest.fn() },
+      auditLog: { findFirst: jest.fn(), create: jest.fn() },
+      $transaction: jest.fn(async (cb: any) => cb(suspPrisma)),
+    };
+    const empSvcSusp = new EmployeesService(suspPrisma);
+    await empSvcSusp.deactivate('emp-s', hrCaller);
+    expect(suspPrisma.user.update).not.toHaveBeenCalled();
   });
 });
