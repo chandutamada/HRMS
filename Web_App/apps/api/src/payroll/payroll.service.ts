@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -32,7 +33,58 @@ import {
 export class PayrollService {
   constructor(private prisma: PrismaService) {}
 
+  private async ensureEditablePayrollPeriod(
+    companyId: string,
+    year: number,
+    month: number,
+    startDate: Date,
+    endDate: Date,
+    totalWorkingDays: number,
+  ) {
+    const existingPeriod = await this.prisma.payrollPeriod.findUnique({
+      where: {
+        companyId_year_month: {
+          companyId,
+          year,
+          month,
+        },
+      },
+    });
+
+    if (existingPeriod?.status === PayrollStatus.FINALIZED) {
+      throw new ConflictException(
+        `Payroll period ${month}/${year} is already FINALIZED and cannot be modified`,
+      );
+    }
+
+    return this.prisma.payrollPeriod.upsert({
+      where: {
+        companyId_year_month: {
+          companyId,
+          year,
+          month,
+        },
+      },
+      update: {
+        status: PayrollStatus.PROCESSING,
+      },
+      create: {
+        companyId,
+        year,
+        month,
+        startDate,
+        endDate,
+        totalWorkingDays,
+        status: PayrollStatus.PROCESSING,
+      },
+    });
+  }
+
   async processPayroll(dto: ProcessPayrollDto, user: AuthenticatedUser) {
+    if (!user.isSuperAdmin && dto.companyId && dto.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot process payroll for another company');
+    }
+
     const targetCompanyId =
       dto.companyId ||
       user.activeCompanyId ||
@@ -47,28 +99,15 @@ export class PayrollService {
     const endDate = new Date(year, month, 0); // Last day of month
     const totalDaysInMonth = endDate.getDate();
 
-    // 1. Upsert PayrollPeriod
-    const payrollPeriod = await this.prisma.payrollPeriod.upsert({
-      where: {
-        companyId_year_month: {
-          companyId: targetCompanyId,
-          year,
-          month,
-        },
-      },
-      update: {
-        status: PayrollStatus.PROCESSING,
-      },
-      create: {
-        companyId: targetCompanyId,
-        year,
-        month,
-        startDate,
-        endDate,
-        totalWorkingDays: totalDaysInMonth,
-        status: PayrollStatus.PROCESSING,
-      },
-    });
+    // 1. Ensure PayrollPeriod is not finalized, then set/create PROCESSING
+    const payrollPeriod = await this.ensureEditablePayrollPeriod(
+      targetCompanyId,
+      year,
+      month,
+      startDate,
+      endDate,
+      totalDaysInMonth,
+    );
 
     // 2. Fetch all employees in this company with active salary structures
     const employees = await this.prisma.employee.findMany({
@@ -129,6 +168,18 @@ export class PayrollService {
       const pt = Number(salaryStructure.professionalTax);
       const totalDeductions = epf + pt;
       const netSalary = grossEarnings - totalDeductions;
+
+      // Skip overwriting already-finalized employee record
+      const existingFinalized = await this.prisma.payrollRecord.findFirst({
+        where: {
+          payrollPeriodId: payrollPeriod.id,
+          employeeId: emp.id,
+          status: PayrollRecordStatus.FINALIZED,
+        },
+      });
+      if (existingFinalized) {
+        continue;
+      }
 
       // Upsert PayrollRecord
       const record = await this.prisma.payrollRecord.upsert({
@@ -424,7 +475,23 @@ export class PayrollService {
     const totalDays = dto.totalDays || daysInMonth;
     const paidDays = dto.paidDays !== undefined ? dto.paidDays : totalDays;
 
-    // 1. Ensure PayrollPeriod exists for this company, year, and month
+    // 1. Ensure PayrollPeriod exists for this company, year, and month (never overwrite finalized)
+    const existingPeriod = await this.prisma.payrollPeriod.findUnique({
+      where: {
+        companyId_year_month: {
+          companyId: employee.companyId,
+          year,
+          month,
+        },
+      },
+    });
+
+    if (existingPeriod?.status === PayrollStatus.FINALIZED) {
+      throw new ConflictException(
+        `Payroll period ${month}/${year} is already FINALIZED and cannot be modified`,
+      );
+    }
+
     const payrollPeriod = await this.prisma.payrollPeriod.upsert({
       where: {
         companyId_year_month: {
@@ -478,6 +545,19 @@ export class PayrollService {
     const recordStatus = dto.finalize ? PayrollRecordStatus.FINALIZED : PayrollRecordStatus.CALCULATED;
 
     return this.prisma.$transaction(async (tx) => {
+      const existingFinalized = await tx.payrollRecord.findFirst({
+        where: {
+          payrollPeriodId: payrollPeriod.id,
+          employeeId: employee.id,
+          status: PayrollRecordStatus.FINALIZED,
+        },
+      });
+      if (existingFinalized) {
+        throw new ConflictException(
+          `A finalized payslip already exists for employee ${employee.employeeCode} in ${month}/${year}`,
+        );
+      }
+
       // Upsert record
       const record = await tx.payrollRecord.upsert({
         where: {
@@ -1126,6 +1206,10 @@ export class PayrollService {
   }
 
   async bulkUploadPayroll(dto: BulkUploadPayrollDto, user: AuthenticatedUser) {
+    if (!user.isSuperAdmin && dto.companyId && dto.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot upload payroll for another company');
+    }
+
     const targetCompanyId =
       dto.companyId ||
       user.activeCompanyId ||
@@ -1144,28 +1228,38 @@ export class PayrollService {
     const endDate = new Date(year, month, 0);
     const totalDaysInMonth = endDate.getDate();
 
-    // 1. Ensure PayrollPeriod exists
-    const payrollPeriod = await this.prisma.payrollPeriod.upsert({
-      where: {
-        companyId_year_month: {
-          companyId: targetCompanyId,
-          year,
-          month,
+    // 1. Refuse finalized period before mutating salary structures or records
+    const payrollPeriod = await this.ensureEditablePayrollPeriod(
+      targetCompanyId,
+      year,
+      month,
+      startDate,
+      endDate,
+      totalDaysInMonth,
+    );
+
+    const empCodes = Array.from(
+      new Set(records.map((r) => r.employeeCode?.trim()).filter(Boolean) as string[]),
+    );
+    if (empCodes.length > 0) {
+      const finalizedConflicts = await this.prisma.payrollRecord.findMany({
+        where: {
+          payrollPeriodId: payrollPeriod.id,
+          status: PayrollRecordStatus.FINALIZED,
+          employee: {
+            companyId: targetCompanyId,
+            employeeCode: { in: empCodes },
+          },
         },
-      },
-      update: {
-        status: PayrollStatus.PROCESSING,
-      },
-      create: {
-        companyId: targetCompanyId,
-        year,
-        month,
-        startDate,
-        endDate,
-        totalWorkingDays: totalDaysInMonth,
-        status: PayrollStatus.PROCESSING,
-      },
-    });
+        include: { employee: { select: { employeeCode: true } } },
+      });
+      if (finalizedConflicts.length > 0) {
+        const codes = finalizedConflicts.map((r) => r.employee.employeeCode).join(', ');
+        throw new ConflictException(
+          `Cannot overwrite finalized payslip record(s) for employee(s): ${codes}`,
+        );
+      }
+    }
 
     let updatedCount = 0;
     const errors: string[] = [];
@@ -1211,6 +1305,19 @@ export class PayrollService {
       const paidDays = Math.max(0, totalDaysInMonth - lopDays);
 
       await this.prisma.$transaction(async (tx) => {
+        const finalizedRec = await tx.payrollRecord.findFirst({
+          where: {
+            payrollPeriodId: payrollPeriod.id,
+            employeeId: employee.id,
+            status: PayrollRecordStatus.FINALIZED,
+          },
+        });
+        if (finalizedRec) {
+          throw new ConflictException(
+            `Cannot overwrite finalized payslip record for employee ${employee.employeeCode}`,
+          );
+        }
+
         // A. Update/create SalaryStructure so it PERMANENTLY carries forward!
         await tx.salaryStructure.updateMany({
           where: { employeeId: employee.id },
@@ -1321,6 +1428,25 @@ export class PayrollService {
 
       updatedCount += 1;
     }
+
+    await this.prisma.auditLog.create({
+      data: {
+        companyId: targetCompanyId,
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'PAYROLL_BULK_UPLOAD',
+        entityName: 'PayrollPeriod',
+        entityId: payrollPeriod.id,
+        afterJson: JSON.stringify({
+          year,
+          month,
+          totalRows: records.length,
+          updatedCount,
+          errorCount: errors.length,
+        }),
+        reason: `Bulk payroll upload for ${month}/${year}`,
+      },
+    });
 
     return {
       success: true,

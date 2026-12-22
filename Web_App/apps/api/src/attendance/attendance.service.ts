@@ -44,6 +44,11 @@ import {
   GeofenceValidationStatus,
   CorrectionStatus,
 } from '@prisma/client';
+import {
+  MS_PER_DAY,
+  getIstTodayUtcMidnight,
+  parseDateOnlyUtc,
+} from '../common/utils/date.util';
 
 @Injectable()
 export class AttendanceService {
@@ -613,13 +618,7 @@ export class AttendanceService {
     }
     const suspiciousDetails: string | null =
       suspicionNotes.length > 0 ? suspicionNotes.join(' ') : null;
-    const istDateString = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(now);
-    const today = new Date(`${istDateString}T00:00:00.000Z`);
+    const today = getIstTodayUtcMidnight(now);
 
     // 3. Find or Create AttendanceRecord for Today (or active overnight field shift on CHECK_OUT)
     let attendanceRecord = await this.prisma.attendanceRecord.findFirst({
@@ -1279,13 +1278,8 @@ export class AttendanceService {
     });
 
     const now = new Date();
-    const istDateString = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(now);
-    const today = new Date(`${istDateString}T00:00:00.000Z`);
+    const today = getIstTodayUtcMidnight(now);
+    const istDateString = today.toISOString().split('T')[0];
 
     const isFieldEmployee = this.isFieldStaff(employee as any);
 
@@ -1478,8 +1472,7 @@ export class AttendanceService {
       throw new BadRequestException('Employee profile required');
     }
 
-    const reqDate = new Date(dto.requestDate);
-    reqDate.setHours(0, 0, 0, 0);
+    const reqDate = parseDateOnlyUtc(dto.requestDate);
 
     const record = await this.prisma.attendanceRecord.findUnique({
       where: {
@@ -1626,8 +1619,7 @@ export class AttendanceService {
       throw new ForbiddenException('Cannot modify attendance of another company');
     }
 
-    const targetDate = new Date(dto.date);
-    targetDate.setHours(0, 0, 0, 0);
+    const targetDate = parseDateOnlyUtc(dto.date);
 
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.attendanceRecord.findUnique({
@@ -1747,11 +1739,8 @@ export class AttendanceService {
   }
 
   async getInOutReport(reportDate: string, user: AuthenticatedUser, companyIdQuery?: string) {
-    const targetDate = reportDate ? new Date(reportDate) : new Date();
-    targetDate.setHours(0, 0, 0, 0);
-
-    const nextDate = new Date(targetDate);
-    nextDate.setDate(nextDate.getDate() + 1);
+    const targetDate = reportDate ? parseDateOnlyUtc(reportDate) : getIstTodayUtcMidnight();
+    const nextDate = new Date(targetDate.getTime() + MS_PER_DAY);
 
     const scope = this.resolveReportEmployeeScope(user, companyIdQuery);
 
@@ -1812,11 +1801,8 @@ export class AttendanceService {
   }
 
   async getDailyReport(reportDate: string, user: AuthenticatedUser, companyIdQuery?: string) {
-    const targetDate = reportDate ? new Date(reportDate) : new Date();
-    targetDate.setHours(0, 0, 0, 0);
-
-    const nextDate = new Date(targetDate);
-    nextDate.setDate(nextDate.getDate() + 1);
+    const targetDate = reportDate ? parseDateOnlyUtc(reportDate) : getIstTodayUtcMidnight();
+    const nextDate = new Date(targetDate.getTime() + MS_PER_DAY);
 
     const scope = this.resolveReportEmployeeScope(user, companyIdQuery);
 
@@ -1970,13 +1956,8 @@ export class AttendanceService {
       return;
     }
 
-    const istDateString = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(now);
-    const today = new Date(`${istDateString}T00:00:00.000Z`);
+    const today = getIstTodayUtcMidnight(now);
+    const istDateString = today.toISOString().split('T')[0];
 
     try {
       const openOfficeRecords = await this.prisma.attendanceRecord.findMany({

@@ -8,8 +8,13 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
-import { ApplyLeaveDto, ReviewLeaveDto, CreateLeaveTypeDto, CalculateLeavePreviewDto } from './dto/leave.dto';
+import { ApplyLeaveDto, ReviewLeaveDto, CreateLeaveTypeDto, CalculateLeavePreviewDto, MAX_LEAVE_RANGE_DAYS } from './dto/leave.dto';
 import { AuthenticatedUser } from '../common/decorators/current-user.decorator';
+import {
+  MS_PER_DAY,
+  getIstTodayUtcMidnight,
+  parseDateOnlyUtc,
+} from '../common/utils/date.util';
 import {
   LeaveStatus,
   LeaveTransactionType,
@@ -84,24 +89,53 @@ export class LeaveService {
     });
   }
 
+  private parseAndValidateLeaveDates(
+    startInput: string | Date,
+    endInput: string | Date,
+  ): { start: Date; end: Date; rangeDays: number } {
+    const start = parseDateOnlyUtc(startInput);
+    const end = parseDateOnlyUtc(endInput);
+
+    if (end < start) {
+      throw new BadRequestException('End date cannot precede start date');
+    }
+
+    const rangeDays = Math.round((end.getTime() - start.getTime()) / MS_PER_DAY) + 1;
+    if (rangeDays > MAX_LEAVE_RANGE_DAYS) {
+      throw new BadRequestException(
+        `Leave date range cannot exceed ${MAX_LEAVE_RANGE_DAYS} days per application`,
+      );
+    }
+
+    return { start, end, rangeDays };
+  }
+
   calculateLeaveDuration(
     startDate: Date,
     endDate: Date,
     leaveTypeCode: string,
     isHalfDay?: boolean,
   ): { totalDays: number; isSandwichApplied: boolean; sandwichDays: number; details: string } {
+    const startUtc = parseDateOnlyUtc(startDate);
+    const endUtc = parseDateOnlyUtc(endDate);
+
     if (isHalfDay) {
+      if (startUtc.getTime() !== endUtc.getTime()) {
+        throw new BadRequestException(
+          'Half-day leave can only be applied for a single date (start date and end date must match)',
+        );
+      }
       return { totalDays: 0.5, isSandwichApplied: false, sandwichDays: 0, details: '0.5 Day (Half Day)' };
     }
 
-    const diffTime = Math.abs(endDate.getTime() - startDate.getTime());
-    const calendarDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
+    const diffTime = Math.abs(endUtc.getTime() - startUtc.getTime());
+    const calendarDays = Math.round(diffTime / MS_PER_DAY) + 1;
 
     let effectiveDays = calendarDays;
     let isSandwich = false;
     let extraSandwichDays = 0;
 
-    const startDay = startDate.getDay(); // 0: Sun, 1: Mon, 5: Fri, 6: Sat
+    const startDay = startUtc.getUTCDay(); // 0: Sun, 1: Mon, 5: Fri, 6: Sat
 
     if (leaveTypeCode === 'EL') {
       if (calendarDays > 1) {
@@ -139,10 +173,7 @@ export class LeaveService {
     });
     if (!leaveType) throw new NotFoundException('Leave type not found');
 
-    const start = new Date(dto.startDate);
-    const end = new Date(dto.endDate);
-    start.setHours(0, 0, 0, 0);
-    end.setHours(0, 0, 0, 0);
+    const { start, end } = this.parseAndValidateLeaveDates(dto.startDate, dto.endDate);
 
     const durationInfo = this.calculateLeaveDuration(
       start,
@@ -157,9 +188,8 @@ export class LeaveService {
     } else if (leaveType.code === 'SL' && durationInfo.totalDays > 1) {
       warning = 'Policy Note: Sick Leave exceeding 1 day requires a Doctor / Medical Certificate.';
     } else if (leaveType.code === 'EL') {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const daysUntilLeave = Math.floor((start.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+      const today = getIstTodayUtcMidnight();
+      const daysUntilLeave = Math.floor((start.getTime() - today.getTime()) / MS_PER_DAY);
       if (daysUntilLeave < 10) {
         warning = 'Policy Note: Earned Leave must normally be applied at least 10 days in advance with work replacement approval.';
       }
@@ -190,29 +220,7 @@ export class LeaveService {
     if (!employee) throw new BadRequestException('Employee profile not found');
     if (!leaveType) throw new NotFoundException('Leave type not found');
 
-    const start = new Date(dto.startDate);
-    const end = new Date(dto.endDate);
-    start.setHours(0, 0, 0, 0);
-    end.setHours(0, 0, 0, 0);
-
-    if (end < start) {
-      throw new BadRequestException('End date cannot precede start date');
-    }
-
-    // Check overlap with existing active leave applications
-    const overlapping = await this.prisma.leaveApplication.findFirst({
-      where: {
-        employeeId: user.employeeId,
-        status: { in: [LeaveStatus.PENDING, LeaveStatus.APPROVED] },
-        OR: [
-          { startDate: { lte: end }, endDate: { gte: start } },
-        ],
-      },
-    });
-
-    if (overlapping) {
-      throw new BadRequestException('You already have a pending or approved leave application for these dates');
-    }
+    const { start, end } = this.parseAndValidateLeaveDates(dto.startDate, dto.endDate);
 
     // Calculate effective duration using Superbee Leave Policy & Sandwich Rule
     const durationInfo = this.calculateLeaveDuration(
@@ -231,8 +239,8 @@ export class LeaveService {
           'Superbee Leave Policy: Casual Leave (CL) can only be taken for a maximum of 2 days in a row. Absences exceeding 2 days must be applied as Earned Leave or Loss of Pay (LOP).'
         );
       }
-      const sDay = start.getDay();
-      const eDay = end.getDay();
+      const sDay = start.getUTCDay();
+      const eDay = end.getUTCDay();
       if (sDay === 0 || eDay === 0) {
         throw new BadRequestException(
           'Superbee Leave Policy: Casual Leave cannot fall on or bridge across Sunday (Weekly Off).'
@@ -254,33 +262,64 @@ export class LeaveService {
       }
     }
 
-    // Verify balance
-    const currentYear = start.getFullYear();
-    const balance = await this.prisma.leaveBalance.findUnique({
-      where: {
-        employeeId_leaveTypeId_year: {
-          employeeId: user.employeeId,
-          leaveTypeId: dto.leaveTypeId,
-          year: currentYear,
-        },
-      },
-    });
-
-    if (balance) {
-      if (Number(balance.availableDays) < totalDays) {
-        throw new BadRequestException(
-          `Insufficient leave balance for ${leaveType.name}. Requested: ${totalDays} day(s), but only ${balance.availableDays} day(s) remain in your account.`,
-        );
-      }
-    } else {
-      if (Number(leaveType.annualEntitlement) < totalDays) {
-        throw new BadRequestException(
-          `Insufficient leave balance for ${leaveType.name}. Entitlement: ${leaveType.annualEntitlement} day(s), Requested: ${totalDays} day(s).`,
-        );
-      }
-    }
+    const currentYear = start.getUTCFullYear();
 
     const leaveApp = await this.prisma.$transaction(async (tx) => {
+      // Check overlap with existing active leave applications atomically
+      const overlapping = await tx.leaveApplication.findFirst({
+        where: {
+          employeeId: user.employeeId!,
+          status: { in: [LeaveStatus.PENDING, LeaveStatus.APPROVED] },
+          OR: [
+            { startDate: { lte: end }, endDate: { gte: start } },
+          ],
+        },
+      });
+
+      if (overlapping) {
+        throw new BadRequestException('You already have a pending or approved leave application for these dates');
+      }
+
+      // Verify balance reserving pendingDays atomically inside transaction
+      const balance = await tx.leaveBalance.findUnique({
+        where: {
+          employeeId_leaveTypeId_year: {
+            employeeId: user.employeeId!,
+            leaveTypeId: dto.leaveTypeId,
+            year: currentYear,
+          },
+        },
+      });
+
+      if (balance) {
+        const effectiveAvailable = Number(balance.availableDays) - Number(balance.pendingDays || 0);
+        if (effectiveAvailable < totalDays) {
+          throw new BadRequestException(
+            `Insufficient leave balance for ${leaveType.name}. Requested: ${totalDays} day(s), remaining after pending requests: ${Math.max(0, effectiveAvailable)} day(s).`,
+          );
+        }
+      } else {
+        const existingUsedOrPending = await tx.leaveApplication.aggregate({
+          _sum: { totalDays: true },
+          where: {
+            employeeId: user.employeeId!,
+            leaveTypeId: dto.leaveTypeId,
+            status: { in: [LeaveStatus.PENDING, LeaveStatus.APPROVED] },
+            startDate: {
+              gte: new Date(Date.UTC(currentYear, 0, 1)),
+              lt: new Date(Date.UTC(currentYear + 1, 0, 1)),
+            },
+          },
+        });
+        const reserved = Number(existingUsedOrPending?._sum?.totalDays || 0);
+        const remaining = Number(leaveType.annualEntitlement) - reserved;
+        if (remaining < totalDays) {
+          throw new BadRequestException(
+            `Insufficient leave balance for ${leaveType.name}. Entitlement: ${leaveType.annualEntitlement} day(s), Remaining after pending/approved: ${Math.max(0, remaining)} day(s), Requested: ${totalDays} day(s).`,
+          );
+        }
+      }
+
       const app = await tx.leaveApplication.create({
         data: {
           employeeId: user.employeeId!,
@@ -422,7 +461,7 @@ export class LeaveService {
       throw new BadRequestException(`Leave application is already ${app.status}`);
     }
 
-    const currentYear = app.startDate.getFullYear();
+    const currentYear = parseDateOnlyUtc(app.startDate).getUTCFullYear();
 
     const result = await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.leaveApplication.updateMany({
@@ -477,29 +516,58 @@ export class LeaveService {
           });
         }
 
-        // Mark attendance records as ON_LEAVE
-        const curDate = new Date(app.startDate);
-        while (curDate <= app.endDate) {
-          await tx.attendanceRecord.upsert({
+        // Mark attendance records as ON_LEAVE in bulk (avoids per-day upsert timeouts)
+        const startUtc = parseDateOnlyUtc(app.startDate);
+        const endUtc = parseDateOnlyUtc(app.endDate);
+        const rangeDays = Math.round((endUtc.getTime() - startUtc.getTime()) / MS_PER_DAY) + 1;
+        if (rangeDays > MAX_LEAVE_RANGE_DAYS) {
+          throw new BadRequestException(
+            `Leave date range cannot exceed ${MAX_LEAVE_RANGE_DAYS} days`,
+          );
+        }
+        const leaveDates: Date[] = [];
+        for (let ts = startUtc.getTime(); ts <= endUtc.getTime(); ts += MS_PER_DAY) {
+          leaveDates.push(new Date(ts));
+        }
+
+        if (leaveDates.length > 0) {
+          const existingRecords = await tx.attendanceRecord.findMany({
             where: {
-              employeeId_date: {
-                employeeId: app.employeeId,
-                date: new Date(curDate),
+              employeeId: app.employeeId,
+              date: { in: leaveDates },
+            },
+            select: { id: true, date: true },
+          });
+
+          if (existingRecords.length > 0) {
+            await tx.attendanceRecord.updateMany({
+              where: { id: { in: existingRecords.map((r) => r.id) } },
+              data: {
+                status: AttendanceStatus.ON_LEAVE,
+                remarks: `Approved ${app.leaveType.name}`,
               },
-            },
-            update: {
-              status: AttendanceStatus.ON_LEAVE,
-              remarks: `Approved ${app.leaveType.name}`,
-            },
-            create: {
+            });
+          }
+
+          const existingDateKeys = new Set(
+            existingRecords.map((r) => r.date.toISOString().split('T')[0]),
+          );
+          const recordsToCreate = leaveDates
+            .filter((d) => !existingDateKeys.has(d.toISOString().split('T')[0]))
+            .map((d) => ({
               employeeId: app.employeeId,
               companyId: app.companyId,
-              date: new Date(curDate),
+              date: d,
               status: AttendanceStatus.ON_LEAVE,
               remarks: `Approved ${app.leaveType.name}`,
-            },
-          });
-          curDate.setDate(curDate.getDate() + 1);
+            }));
+
+          if (recordsToCreate.length > 0) {
+            await tx.attendanceRecord.createMany({
+              data: recordsToCreate,
+              skipDuplicates: true,
+            });
+          }
         }
       } else if (dto.status === LeaveStatus.REJECTED) {
         if (balance) {

@@ -29,6 +29,9 @@ import { BulkCreateEmployeesDto } from '../employees/dto/employee.dto';
 import { CreateSalaryStructureDto, OverridePayrollItemDto } from '../payroll/dto/payroll.dto';
 import { HelpdeskService } from '../helpdesk/helpdesk.service';
 import { LeaveService } from '../leave/leave.service';
+import { ApplyLeaveDto } from '../leave/dto/leave.dto';
+import { PayrollService } from '../payroll/payroll.service';
+import { parseDateOnlyUtc } from '../common/utils/date.util';
 import { ReportsService } from '../reports/reports.service';
 import { AllExceptionsFilter } from '../common/filters/http-exception.filter';
 import { UploadsController } from '../common/controllers/uploads.controller';
@@ -2128,5 +2131,187 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     const empSvcSusp = new EmployeesService(suspPrisma);
     await empSvcSusp.deactivate('emp-s', hrCaller);
     expect(suspPrisma.user.update).not.toHaveBeenCalled();
+  });
+
+  // #13 Finalized payroll protection, leave half-day/pending-balance/range caps, bulk approval, and UTC date parsing
+  it('#13 blocks finalized payroll overwrites, restricts half-day/range/pending balance, uses bulk attendance approval, and parses dates in UTC', async () => {
+    const hrCaller: any = { id: 'hr-1', email: 'hr@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+
+    // 1) bulkUploadPayroll rejects FINALIZED period without mutating records/salaryStructure
+    const finalizedPeriodPrisma: any = {
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'pp-1', companyId: 'comp-1', status: 'FINALIZED' }),
+        upsert: jest.fn(),
+      },
+      salaryStructure: { updateMany: jest.fn(), create: jest.fn() },
+      auditLog: { create: jest.fn() },
+    };
+    const payrollSvc1 = new PayrollService(finalizedPeriodPrisma);
+    await expect(
+      payrollSvc1.bulkUploadPayroll(
+        {
+          year: 2026,
+          month: 10,
+          records: [{ employeeCode: 'EMP001', basicSalary: 1 }] as any,
+        },
+        hrCaller,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(finalizedPeriodPrisma.payrollPeriod.upsert).not.toHaveBeenCalled();
+    expect(finalizedPeriodPrisma.salaryStructure.updateMany).not.toHaveBeenCalled();
+
+    // 1b) bulkUploadPayroll rejects when target employee already has a FINALIZED record, and logs audit on valid upload
+    const finalizedRecPrisma: any = {
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'pp-2', companyId: 'comp-1', status: 'PROCESSING' }),
+        upsert: jest.fn().mockResolvedValue({ id: 'pp-2', companyId: 'comp-1', status: 'PROCESSING' }),
+      },
+      payrollRecord: {
+        findMany: jest.fn().mockResolvedValue([{ id: 'pr-1', employee: { employeeCode: 'EMP001' } }]),
+      },
+    };
+    await expect(
+      new PayrollService(finalizedRecPrisma).bulkUploadPayroll(
+        { year: 2026, month: 10, records: [{ employeeCode: 'EMP001', basicSalary: 100 }] as any },
+        hrCaller,
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    const editableBulkPrisma: any = {
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({ id: 'pp-3', companyId: 'comp-1', status: 'PROCESSING' }),
+      },
+      payrollRecord: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({ id: 'pr-new' }),
+      },
+      employee: { findFirst: jest.fn().mockResolvedValue({ id: 'emp-1', companyId: 'comp-1', employeeCode: 'EMP001' }) },
+      salaryStructure: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), create: jest.fn().mockResolvedValue({ id: 'ss-1' }) },
+      payrollLineItem: { deleteMany: jest.fn(), createMany: jest.fn() },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-bulk' }) },
+      $transaction: jest.fn(async (cb: any) => cb(editableBulkPrisma)),
+    };
+    await new PayrollService(editableBulkPrisma).bulkUploadPayroll(
+      { year: 2026, month: 10, records: [{ employeeCode: 'EMP001', basicSalary: 50000 }] as any },
+      hrCaller,
+    );
+    expect(editableBulkPrisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ action: 'PAYROLL_BULK_UPLOAD', entityId: 'pp-3' }),
+      }),
+    );
+
+    // 2) generateIndividualPayslip rejects overwriting a FINALIZED record
+    const indivPrisma: any = {
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 'emp-1', companyId: 'comp-1', employeeCode: 'EMP001' }) },
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'pp-4', companyId: 'comp-1', status: 'PROCESSING' }),
+        upsert: jest.fn().mockResolvedValue({ id: 'pp-4', companyId: 'comp-1', status: 'PROCESSING' }),
+      },
+      payrollRecord: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'pr-fin', status: 'FINALIZED' }),
+        upsert: jest.fn(),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(indivPrisma)),
+    };
+    await expect(
+      new PayrollService(indivPrisma).generateIndividualPayslip(
+        { employeeId: 'emp-1', year: 2026, month: 10, basicSalary: 2 } as any,
+        hrCaller,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(indivPrisma.payrollRecord.upsert).not.toHaveBeenCalled();
+
+    // 3) Half-day multi-day leave & unbounded range rejected by DTO and LeaveService
+    const badHalfDayDto = plainToInstance(ApplyLeaveDto, {
+      leaveTypeId: 'lt-1',
+      startDate: '2027-03-01',
+      endDate: '2027-03-30',
+      isHalfDay: true,
+      reason: 'Vacation',
+    });
+    expect((await validate(badHalfDayDto)).length).toBeGreaterThan(0);
+
+    const longRangeDto = plainToInstance(ApplyLeaveDto, {
+      leaveTypeId: 'lt-1',
+      startDate: '2027-01-01',
+      endDate: '2060-12-31',
+      isHalfDay: false,
+      reason: 'Too long',
+    });
+    expect((await validate(longRangeDto)).length).toBeGreaterThan(0);
+
+    // Pending balance is reserved atomically and cannot be double-spent across pending requests
+    const empCaller: any = { id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] };
+    const leaveApplyPrisma: any = {
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 'emp-1', gender: 'MALE', companyId: 'comp-1' }) },
+      leaveType: { findUnique: jest.fn().mockResolvedValue({ id: 'lt-1', code: 'EL', name: 'Earned Leave', annualEntitlement: 10 }) },
+      leaveApplication: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+      leaveBalance: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'lb-1', availableDays: 5, pendingDays: 4 }),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(leaveApplyPrisma)),
+    };
+    const leaveSvc = new LeaveService(leaveApplyPrisma);
+    expect(() =>
+      leaveSvc.calculateLeaveDuration(parseDateOnlyUtc('2027-03-01'), parseDateOnlyUtc('2027-03-30'), 'EL', true),
+    ).toThrow(BadRequestException);
+
+    await expect(
+      leaveSvc.applyLeave(
+        {
+          leaveTypeId: 'lt-1',
+          startDate: '2027-04-05',
+          endDate: '2027-04-06',
+          reason: 'Two days when only 1 unreserved remains',
+        },
+        empCaller,
+      ),
+    ).rejects.toThrow(BadRequestException);
+    expect(leaveApplyPrisma.leaveApplication.create).not.toHaveBeenCalled();
+
+    // 4) reviewLeave uses bulk findMany + createMany/updateMany instead of per-day upsert
+    const reviewPrisma: any = {
+      leaveApplication: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'la-bulk',
+          companyId: 'comp-1',
+          employeeId: 'emp-1',
+          leaveTypeId: 'lt-1',
+          status: 'PENDING',
+          startDate: new Date('2027-03-01T00:00:00.000Z'),
+          endDate: new Date('2027-03-03T00:00:00.000Z'),
+          totalDays: 3,
+          employee: { id: 'emp-1', userId: 'u-1', firstName: 'A', lastName: 'B' },
+          leaveType: { name: 'EL' },
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      leaveBalance: { findUnique: jest.fn().mockResolvedValue(null) },
+      attendanceRecord: {
+        findMany: jest.fn().mockResolvedValue([{ id: 'att-1', date: new Date('2027-03-01T00:00:00.000Z') }]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        createMany: jest.fn().mockResolvedValue({ count: 2 }),
+        upsert: jest.fn(),
+      },
+      notification: { create: jest.fn().mockResolvedValue({ id: 'n-1' }) },
+      $transaction: jest.fn(async (cb: any) => cb(reviewPrisma)),
+    };
+    await new LeaveService(reviewPrisma).reviewLeave('la-bulk', { status: 'APPROVED' as any }, hrCaller);
+    expect(reviewPrisma.attendanceRecord.upsert).not.toHaveBeenCalled();
+    expect(reviewPrisma.attendanceRecord.updateMany).toHaveBeenCalledTimes(1);
+    expect(reviewPrisma.attendanceRecord.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([
+          expect.objectContaining({ date: new Date('2027-03-02T00:00:00.000Z') }),
+          expect.objectContaining({ date: new Date('2027-03-03T00:00:00.000Z') }),
+        ]),
+      }),
+    );
+
+    // 5) Date-only strings parse to exact UTC midnight (never shifted by server timezone)
+    expect(parseDateOnlyUtc('2027-03-01').toISOString()).toBe('2027-03-01T00:00:00.000Z');
   });
 });
