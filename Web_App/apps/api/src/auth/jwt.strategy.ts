@@ -15,6 +15,8 @@ export interface JwtPayload {
   permissions: string[];
   isSuperAdmin: boolean;
   sid?: string;
+  iat?: number;
+  authTime?: number;
 }
 
 @Injectable()
@@ -43,8 +45,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         status: true,
         isSuperAdmin: true,
         companyId: true,
+        passwordChangedAt: true,
         company: { select: { code: true, status: true } },
-        employee: { select: { id: true, officeLocationId: true } },
+        employee: { select: { id: true, officeLocationId: true, employmentStatus: true } },
         roles: {
           select: {
             role: {
@@ -66,8 +69,53 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('Account is inactive, suspended, or does not exist');
     }
 
+    if (
+      user.employee?.employmentStatus &&
+      ['TERMINATED', 'RESIGNED'].includes(String(user.employee.employmentStatus))
+    ) {
+      throw new UnauthorizedException('Employee access has been terminated');
+    }
+
     if (!user.isSuperAdmin && user.company && user.company.status !== 'ACTIVE') {
       throw new UnauthorizedException('Company account is suspended or inactive');
+    }
+
+    const tokenIssuedMs =
+      typeof payload.authTime === 'number'
+        ? payload.authTime
+        : typeof payload.iat === 'number'
+          ? payload.iat * 1000
+          : null;
+
+    if (tokenIssuedMs !== null) {
+      if (user.passwordChangedAt) {
+        const changedMs =
+          typeof payload.authTime === 'number'
+            ? user.passwordChangedAt.getTime()
+            : Math.floor(user.passwordChangedAt.getTime() / 1000) * 1000;
+        if (tokenIssuedMs < changedMs) {
+          throw new UnauthorizedException('Password has been changed. Please log in again.');
+        }
+      } else {
+        const lastReset = await this.prisma.auditLog?.findFirst?.({
+          where: {
+            entityName: 'User',
+            entityId: user.id,
+            action: 'EMPLOYEE_PASSWORD_RESET',
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        });
+        if (lastReset?.createdAt) {
+          const resetMs =
+            typeof payload.authTime === 'number'
+              ? lastReset.createdAt.getTime()
+              : Math.floor(lastReset.createdAt.getTime() / 1000) * 1000;
+          if (tokenIssuedMs < resetMs) {
+            throw new UnauthorizedException('Password was reset. Please log in again.');
+          }
+        }
+      }
     }
 
     const roles = user.roles.map((r) => r.role.name.toString());

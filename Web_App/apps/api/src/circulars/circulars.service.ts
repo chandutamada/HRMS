@@ -40,14 +40,16 @@ export class CircularsService {
       }
     }
 
+    const effectiveStatus = dto.status ?? CircularStatus.PUBLISHED;
+
     const circular = await this.prisma.$transaction(async (tx) => {
       const created = await tx.circular.create({
         data: {
           title: dto.title,
           content: dto.content,
-          status: dto.status || CircularStatus.PUBLISHED,
+          status: effectiveStatus,
           requiresAcknowledgement: dto.requiresAcknowledgement !== undefined ? dto.requiresAcknowledgement : false,
-          publishedAt: dto.status === CircularStatus.PUBLISHED ? new Date() : null,
+          publishedAt: effectiveStatus === CircularStatus.PUBLISHED ? new Date() : null,
           createdById: user.id,
         },
       });
@@ -63,7 +65,7 @@ export class CircularsService {
       }
 
       // Create in-app notifications for employees of targeted companies
-      if (dto.status === CircularStatus.PUBLISHED) {
+      if (effectiveStatus === CircularStatus.PUBLISHED) {
         const targetEmployees = await tx.employee.findMany({
           where: { companyId: { in: companies.map((c) => c.id) } },
           select: { userId: true, companyId: true },
@@ -86,7 +88,7 @@ export class CircularsService {
       return created;
     });
 
-    if (this.trackingGateway && dto.status === CircularStatus.PUBLISHED) {
+    if (this.trackingGateway && effectiveStatus === CircularStatus.PUBLISHED) {
       try {
         const payload = {
           id: circular.id,
@@ -194,15 +196,19 @@ export class CircularsService {
   }
 
   async getStats(id: string, user: AuthenticatedUser) {
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+
     const circular = await this.prisma.circular.findUnique({
       where: { id },
       include: {
         targetCompanies: { include: { company: true } },
         acknowledgements: {
+          where: !isSuperAdmin && user.companyId ? { employee: { companyId: user.companyId } } : undefined,
           include: {
             employee: {
               select: {
                 id: true,
+                companyId: true,
                 firstName: true,
                 lastName: true,
                 employeeCode: true,
@@ -218,27 +224,43 @@ export class CircularsService {
       throw new NotFoundException('Circular not found');
     }
 
-    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
     const isTargeted = circular.targetCompanies.some((tc) => tc.companyId === user.companyId);
     if (!isSuperAdmin && !isTargeted) {
       throw new ForbiddenException('Access denied to circular statistics for another company');
     }
 
-    const targetCompanyIds = circular.targetCompanies.map((t) => t.companyId);
-    const totalTargetEmployees = await this.prisma.employee.count({
-      where: { companyId: { in: targetCompanyIds } },
+    const scopedCompanyIds = isSuperAdmin
+      ? circular.targetCompanies.map((t) => t.companyId)
+      : [user.companyId!].filter(Boolean);
+
+    const totalTargetEmployees =
+      scopedCompanyIds.length > 0
+        ? await this.prisma.employee.count({
+            where: { companyId: { in: scopedCompanyIds } },
+          })
+        : 0;
+
+    const scopedAcknowledgements = (isSuperAdmin
+      ? circular.acknowledgements
+      : circular.acknowledgements.filter(
+          (a: any) => !a.employee?.companyId || a.employee.companyId === user.companyId,
+        )
+    ).map((a: any) => {
+      if (!a.employee) return a;
+      const { companyId: _cid, ...safeEmp } = a.employee;
+      return { ...a, employee: safeEmp };
     });
 
     return {
       circularId: id,
       title: circular.title,
       totalTargetEmployees,
-      totalAcknowledged: circular.acknowledgements.length,
+      totalAcknowledged: scopedAcknowledgements.length,
       acknowledgementRate:
         totalTargetEmployees > 0
-          ? `${Math.round((circular.acknowledgements.length / totalTargetEmployees) * 100)}%`
+          ? `${Math.round((scopedAcknowledgements.length / totalTargetEmployees) * 100)}%`
           : '0%',
-      acknowledgements: circular.acknowledgements,
+      acknowledgements: scopedAcknowledgements,
     };
   }
 

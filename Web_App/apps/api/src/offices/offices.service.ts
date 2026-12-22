@@ -26,7 +26,7 @@ export class OfficesService {
       user.activeCompanyId ||
       (user.isSuperAdmin ? undefined : user.companyId);
 
-    const whereClause: any = {};
+    const whereClause: any = { isActive: true };
     if (targetCompanyId) {
       whereClause.companyId = targetCompanyId;
     }
@@ -249,23 +249,13 @@ export class OfficesService {
         data: { officeLocationId: null },
       });
 
-      // 2. Safely unlink attendance events
-      await tx.attendanceEvent.updateMany({
-        where: { officeLocationId: id },
-        data: { officeLocationId: null },
-      });
-
-      // 3. Clean up any geofence audit logs
-      await tx.geofenceAuditLog.deleteMany({
-        where: { officeLocationId: id },
-      });
-
-      // 4. Delete the office location
-      await tx.officeLocation.delete({
+      // 2. Soft-delete the office location so geofenceAuditLog and attendanceEvent history stay intact
+      await tx.officeLocation.update({
         where: { id },
+        data: { isActive: false },
       });
 
-      // 5. Create System Audit Log
+      // 3. Create System Audit Log
       await tx.auditLog.create({
         data: {
           companyId: office.companyId,
@@ -283,13 +273,13 @@ export class OfficesService {
             radiusMeters: office.radiusMeters,
             assignedEmployeesCount: office._count.employees,
           }),
-          reason: 'Office location removed by HR Administrator',
+          reason: 'Office location soft-deleted by HR Administrator (geofence history preserved)',
         },
       });
 
       return {
         success: true,
-        message: `Office "${office.name}" (${office.code}) has been successfully deleted.`,
+        message: `Office "${office.name}" (${office.code}) has been deactivated and geofence history preserved.`,
         deletedOfficeId: id,
       };
     });
@@ -347,8 +337,8 @@ export class OfficesService {
     const office = await this.prisma.officeLocation.findUnique({
       where: { id: officeId },
     });
-    if (!office) {
-      throw new NotFoundException('Office location not found');
+    if (!office || office.isActive === false) {
+      throw new NotFoundException('Office location not found or inactive');
     }
 
     if (!isSuperAdmin && office.companyId !== user.companyId) {
@@ -381,8 +371,8 @@ export class OfficesService {
     const office = await this.prisma.officeLocation.findUnique({
       where: { id: officeId },
     });
-    if (!office) {
-      throw new NotFoundException('Office location not found');
+    if (!office || office.isActive === false) {
+      throw new NotFoundException('Office location not found or inactive');
     }
 
     const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');

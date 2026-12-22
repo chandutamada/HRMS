@@ -2314,4 +2314,232 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     // 5) Date-only strings parse to exact UTC midnight (never shifted by server timezone)
     expect(parseDateOnlyUtc('2027-03-01').toISOString()).toBe('2027-03-01T00:00:00.000Z');
   });
+
+  // #14 Cross-company employee FK check, termination user sync, JWT passwordChangedAt/reset, circular stats/publish, and office geofence history
+  it('#14 rejects cross-company employee FKs, syncs TERMINATED status on update, invalidates pre-reset/change JWTs, scopes circular stats, publishes default circulars, and soft-deletes offices', async () => {
+    const hrCaller: any = { id: 'hr-1', email: 'hr@comp1.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+
+    // 1) Employee update blocks cross-company reportingManagerId / officeLocationId
+    const empFkPrisma: any = {
+      employee: {
+        findUnique: jest.fn(async ({ where }: any) => {
+          if (where?.id === 'emp-1') {
+            return { id: 'emp-1', userId: 'u-1', companyId: 'comp-1', employeeCode: 'E1', employmentStatus: 'FULL_TIME', workLocationType: 'ON_SITE' };
+          }
+          if (where?.id === 'mgr-other') {
+            return { id: 'mgr-other', companyId: 'comp-2' };
+          }
+          return null;
+        }),
+        update: jest.fn(),
+      },
+      officeLocation: {
+        findUnique: jest.fn(async () => ({ id: 'off-other', companyId: 'comp-2' })),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(empFkPrisma)),
+    };
+    const empSvcFk = new EmployeesService(empFkPrisma);
+    await expect(
+      empSvcFk.update('emp-1', { reportingManagerId: 'mgr-other' } as any, hrCaller),
+    ).rejects.toThrow(ForbiddenException);
+    await expect(
+      empSvcFk.update('emp-1', { officeLocationId: 'off-other' } as any, hrCaller),
+    ).rejects.toThrow(ForbiddenException);
+    expect(empFkPrisma.employee.update).not.toHaveBeenCalled();
+
+    // 2) Setting employmentStatus=TERMINATED through update deactivates user, revokes refresh tokens, and audits
+    const termPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-1',
+          userId: 'u-1',
+          companyId: 'comp-1',
+          employeeCode: 'E1',
+          employmentStatus: 'FULL_TIME',
+          workLocationType: 'ON_SITE',
+          user: { status: 'ACTIVE', isSuperAdmin: false, roles: [{ role: { name: 'EMPLOYEE' } }] },
+        }),
+        update: jest.fn().mockResolvedValue({ id: 'emp-1', employmentStatus: 'TERMINATED' }),
+      },
+      user: { update: jest.fn().mockResolvedValue({ id: 'u-1', status: 'INACTIVE' }) },
+      refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-t' }) },
+      $transaction: jest.fn(async (cb: any) => cb(termPrisma)),
+    };
+    await new EmployeesService(termPrisma).update('emp-1', { employmentStatus: 'TERMINATED' as any }, hrCaller);
+    expect(termPrisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'u-1' },
+      data: { status: 'INACTIVE' },
+    });
+    expect(termPrisma.refreshToken.updateMany).toHaveBeenCalledWith({
+      where: { userId: 'u-1', isRevoked: false },
+      data: { isRevoked: true },
+    });
+    expect(termPrisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ action: 'EMPLOYEE_DEACTIVATED', entityId: 'emp-1' }),
+      }),
+    );
+
+    // 3) & 5) Circular create without status defaults to PUBLISHED + notifies, and getStats scopes to caller company
+    const circPrisma: any = {
+      company: { findMany: jest.fn().mockResolvedValue([{ id: 'comp-1', code: 'C1' }]) },
+      circular: {
+        create: jest.fn(async ({ data }: any) => ({ id: 'circ-new', ...data })),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'circ-shared',
+          title: 'Shared Policy',
+          targetCompanies: [{ companyId: 'comp-1' }, { companyId: 'comp-2' }],
+          acknowledgements: [
+            { id: 'a-1', employee: { id: 'e-1', companyId: 'comp-1', firstName: 'A', lastName: 'One', employeeCode: 'C1-1' } },
+            { id: 'a-2', employee: { id: 'e-2', companyId: 'comp-2', firstName: 'B', lastName: 'Two', employeeCode: 'C2-1' } },
+          ],
+        }),
+      },
+      circularTargetCompany: { create: jest.fn() },
+      employee: {
+        findMany: jest.fn().mockResolvedValue([{ userId: 'u-1', companyId: 'comp-1' }]),
+        count: jest.fn().mockResolvedValue(2),
+      },
+      notification: { create: jest.fn() },
+      $transaction: jest.fn(async (cb: any) => cb(circPrisma)),
+    };
+    const circSvc = new CircularsService(circPrisma);
+    const createdCirc: any = await circSvc.create(
+      { title: 'Notice', content: 'Hello', targetCompanyCodes: ['C1'] } as any,
+      hrCaller,
+    );
+    expect(createdCirc.status).toBe('PUBLISHED');
+    expect(createdCirc.publishedAt).toBeInstanceOf(Date);
+    expect(circPrisma.notification.create).toHaveBeenCalledTimes(1);
+
+    const stats = await circSvc.getStats('circ-shared', hrCaller);
+    expect(circPrisma.employee.count).toHaveBeenCalledWith({
+      where: { companyId: { in: ['comp-1'] } },
+    });
+    expect(stats.acknowledgements).toHaveLength(1);
+    expect(stats.acknowledgements[0].employee.employeeCode).toBe('C1-1');
+
+    // 4) JwtStrategy rejects terminated employee, pre-passwordChangedAt tokens, and pre-reset tokens; resetPassword logs audit
+    const cfgMock: any = { getOrThrow: jest.fn().mockReturnValue('test-secret-0123456789abcdef0123456789') };
+    const resetAuditAt = new Date('2026-12-22T10:00:00.000Z');
+    const jwtPrisma: any = {
+      user: {
+        findUnique: jest.fn()
+          .mockResolvedValueOnce({
+            id: 'u-term',
+            email: 't@c.com',
+            status: 'ACTIVE',
+            isSuperAdmin: false,
+            companyId: 'comp-1',
+            passwordChangedAt: null,
+            company: { code: 'C1', status: 'ACTIVE' },
+            employee: { id: 'e-term', employmentStatus: 'TERMINATED' },
+            roles: [],
+          })
+          .mockResolvedValueOnce({
+            id: 'u-chg',
+            email: 'c@c.com',
+            status: 'ACTIVE',
+            isSuperAdmin: false,
+            companyId: 'comp-1',
+            passwordChangedAt: resetAuditAt,
+            company: { code: 'C1', status: 'ACTIVE' },
+            employee: { id: 'e-chg', employmentStatus: 'FULL_TIME' },
+            roles: [],
+          })
+          .mockResolvedValueOnce({
+            id: 'u-rst',
+            email: 'r@c.com',
+            status: 'ACTIVE',
+            isSuperAdmin: false,
+            companyId: 'comp-1',
+            passwordChangedAt: null,
+            company: { code: 'C1', status: 'ACTIVE' },
+            employee: { id: 'e-rst', employmentStatus: 'FULL_TIME' },
+            roles: [],
+          }),
+      },
+      auditLog: {
+        findFirst: jest.fn().mockResolvedValue({ createdAt: resetAuditAt }),
+      },
+    };
+    const jwtStrat = new JwtStrategy(cfgMock, jwtPrisma);
+    await expect(
+      jwtStrat.validate({ sub: 'u-term', email: 't@c.com', roles: [], permissions: [], isSuperAdmin: false }),
+    ).rejects.toThrow(UnauthorizedException);
+    await expect(
+      jwtStrat.validate({
+        sub: 'u-chg',
+        email: 'c@c.com',
+        roles: [],
+        permissions: [],
+        isSuperAdmin: false,
+        authTime: resetAuditAt.getTime() - 1000,
+      }),
+    ).rejects.toThrow(UnauthorizedException);
+    await expect(
+      jwtStrat.validate({
+        sub: 'u-rst',
+        email: 'r@c.com',
+        roles: [],
+        permissions: [],
+        isSuperAdmin: false,
+        authTime: resetAuditAt.getTime() - 1000,
+      }),
+    ).rejects.toThrow(UnauthorizedException);
+
+    // resetPassword writes EMPLOYEE_PASSWORD_RESET audit entry
+    const resetPwdPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-r',
+          userId: 'u-r',
+          companyId: 'comp-1',
+          employeeCode: 'E-R',
+          user: { id: 'u-r', isSuperAdmin: false, roles: [{ role: { name: 'EMPLOYEE' } }] },
+        }),
+      },
+      user: { update: jest.fn().mockResolvedValue({ id: 'u-r' }) },
+      refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-r' }) },
+      $transaction: jest.fn(async (cb: any) => cb(resetPwdPrisma)),
+    };
+    await new EmployeesService(resetPwdPrisma).resetPassword('emp-r', hrCaller);
+    expect(resetPwdPrisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ action: 'EMPLOYEE_PASSWORD_RESET', entityId: 'u-r' }),
+      }),
+    );
+
+    // 6) Deleting an office soft-deletes (isActive=false) and preserves geofenceAuditLog
+    const officePrisma: any = {
+      officeLocation: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'off-1',
+          companyId: 'comp-1',
+          name: 'HQ',
+          code: 'HQ',
+          address: 'Main',
+          latitude: 17.7,
+          longitude: 83.3,
+          radiusMeters: 100,
+          _count: { employees: 1 },
+        }),
+        update: jest.fn().mockResolvedValue({ id: 'off-1', isActive: false }),
+        delete: jest.fn(),
+      },
+      employee: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      geofenceAuditLog: { deleteMany: jest.fn() },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-off' }) },
+      $transaction: jest.fn(async (cb: any) => cb(officePrisma)),
+    };
+    await new OfficesService(officePrisma).remove('off-1', hrCaller);
+    expect(officePrisma.geofenceAuditLog.deleteMany).not.toHaveBeenCalled();
+    expect(officePrisma.officeLocation.delete).not.toHaveBeenCalled();
+    expect(officePrisma.officeLocation.update).toHaveBeenCalledWith({
+      where: { id: 'off-1' },
+      data: { isActive: false },
+    });
+  });
 });

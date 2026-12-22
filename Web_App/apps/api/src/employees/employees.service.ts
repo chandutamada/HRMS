@@ -275,6 +275,14 @@ export class EmployeesService {
       throw new BadRequestException('Target Company ID is required to create an employee');
     }
 
+    await this.validateEmployeeCompanyRelations(this.prisma, targetCompanyId, {
+      departmentId: dto.departmentId || null,
+      designationId: dto.designationId || null,
+      officeLocationId: dto.officeLocationId || null,
+      shiftId: dto.shiftId || null,
+      reportingManagerId: dto.reportingManagerId || null,
+    });
+
     // Check code duplication
     const existingCode = await this.prisma.employee.findUnique({
       where: {
@@ -307,6 +315,11 @@ export class EmployeesService {
       where: { name: UserRoleType.EMPLOYEE },
     });
 
+    const createUserStatus =
+      dto.employmentStatus && EmployeesService.TERMINATED_STATUSES.has(String(dto.employmentStatus))
+        ? 'INACTIVE'
+        : 'ACTIVE';
+
     // Execute in transaction
     const newEmployee = await this.prisma.$transaction(async (tx) => {
       // 1. Create User
@@ -316,6 +329,7 @@ export class EmployeesService {
           email: dto.email,
           employeeCode: dto.employeeCode,
           passwordHash,
+          status: createUserStatus as any,
         },
       });
 
@@ -447,13 +461,166 @@ export class EmployeesService {
     return newEmployee;
   }
 
+  private static readonly TERMINATED_STATUSES = new Set(['TERMINATED', 'RESIGNED']);
+
+  private async validateEmployeeCompanyRelations(
+    db: any,
+    companyId: string,
+    relations: {
+      departmentId?: string | null;
+      designationId?: string | null;
+      officeLocationId?: string | null;
+      shiftId?: string | null;
+      reportingManagerId?: string | null;
+    },
+    selfEmployeeId?: string,
+  ) {
+    if (relations.departmentId) {
+      const dept = await db.department?.findUnique?.({
+        where: { id: relations.departmentId },
+        select: { id: true, companyId: true },
+      });
+      if (!dept) throw new NotFoundException('Selected department not found');
+      if (dept.companyId !== companyId) {
+        throw new ForbiddenException('Cannot assign department from another company');
+      }
+    }
+
+    if (relations.designationId) {
+      const desig = await db.designation?.findUnique?.({
+        where: { id: relations.designationId },
+        select: { id: true, companyId: true },
+      });
+      if (!desig) throw new NotFoundException('Selected designation not found');
+      if (desig.companyId !== companyId) {
+        throw new ForbiddenException('Cannot assign designation from another company');
+      }
+    }
+
+    if (relations.officeLocationId) {
+      const office = await db.officeLocation?.findUnique?.({
+        where: { id: relations.officeLocationId },
+        select: { id: true, companyId: true },
+      });
+      if (!office) throw new NotFoundException('Selected office location not found');
+      if (office.companyId !== companyId) {
+        throw new ForbiddenException('Cannot assign office location from another company');
+      }
+    }
+
+    if (relations.shiftId) {
+      const shift = await db.shift?.findUnique?.({
+        where: { id: relations.shiftId },
+        select: { id: true, companyId: true },
+      });
+      if (!shift) throw new NotFoundException('Selected shift not found');
+      if (shift.companyId !== companyId) {
+        throw new ForbiddenException('Cannot assign shift from another company');
+      }
+    }
+
+    if (relations.reportingManagerId) {
+      if (selfEmployeeId && relations.reportingManagerId === selfEmployeeId) {
+        throw new BadRequestException('An employee cannot be their own reporting manager');
+      }
+      const mgr = await db.employee?.findUnique?.({
+        where: { id: relations.reportingManagerId },
+        select: { id: true, companyId: true },
+      });
+      if (!mgr) throw new NotFoundException('Selected reporting manager not found');
+      if (mgr.companyId !== companyId) {
+        throw new ForbiddenException('Cannot assign reporting manager from another company');
+      }
+    }
+  }
+
+  private async syncUserAccessForEmploymentTransition(
+    tx: any,
+    emp: { id: string; userId?: string | null; companyId: string; user?: any },
+    mode: 'DEACTIVATE' | 'REACTIVATE',
+    actor: AuthenticatedUser,
+    reason: string,
+  ) {
+    if (!emp.userId) return;
+
+    if (mode === 'DEACTIVATE') {
+      const shouldInactivateUser = emp.user?.status === 'ACTIVE' || !emp.user?.status;
+      if (shouldInactivateUser) {
+        await tx.user?.update?.({
+          where: { id: emp.userId },
+          data: { status: 'INACTIVE' },
+        });
+      }
+      await tx.refreshToken?.updateMany?.({
+        where: { userId: emp.userId, isRevoked: false },
+        data: { isRevoked: true },
+      });
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: emp.companyId,
+          actorId: actor.id,
+          actorEmail: actor.email,
+          action: 'EMPLOYEE_DEACTIVATED',
+          entityName: 'Employee',
+          entityId: emp.id,
+          afterJson: JSON.stringify({ autoDeactivatedUser: shouldInactivateUser }),
+          reason,
+        },
+      });
+      return;
+    }
+
+    if (emp.user?.status === 'INACTIVE') {
+      const lastToggleLog = await tx.auditLog?.findFirst?.({
+        where: {
+          entityName: 'Employee',
+          entityId: emp.id,
+          action: { in: ['EMPLOYEE_DEACTIVATED', 'EMPLOYEE_REACTIVATED'] },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      let wasAutoDeactivated = false;
+      if (lastToggleLog?.action === 'EMPLOYEE_DEACTIVATED' && lastToggleLog.afterJson) {
+        try {
+          wasAutoDeactivated = JSON.parse(lastToggleLog.afterJson)?.autoDeactivatedUser === true;
+        } catch {
+          wasAutoDeactivated = false;
+        }
+      }
+      if (wasAutoDeactivated) {
+        await tx.user?.update?.({
+          where: { id: emp.userId },
+          data: { status: 'ACTIVE' },
+        });
+      }
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: emp.companyId,
+          actorId: actor.id,
+          actorEmail: actor.email,
+          action: 'EMPLOYEE_REACTIVATED',
+          entityName: 'Employee',
+          entityId: emp.id,
+          afterJson: JSON.stringify({ restoredUserAccess: wasAutoDeactivated }),
+          reason,
+        },
+      });
+    }
+  }
+
   async update(id: string, dto: UpdateEmployeeDto, user: AuthenticatedUser) {
-    const employee = await this.prisma.employee.findUnique({ where: { id } });
+    const employee = await this.prisma.employee.findUnique({
+      where: { id },
+      include: {
+        user: { include: { roles: { include: { role: true } } } },
+      },
+    });
     if (!employee) {
       throw new NotFoundException('Employee not found');
     }
 
-    if (!user.isSuperAdmin && user.companyId !== employee.companyId) {
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    if (!isSuperAdmin && user.companyId !== employee.companyId) {
       throw new ForbiddenException('You cannot modify employee from another company');
     }
 
@@ -600,6 +767,39 @@ export class EmployeesService {
     }
     delete (dataToUpdate as any).deviceUserId;
 
+    await this.validateEmployeeCompanyRelations(
+      this.prisma,
+      employee.companyId,
+      {
+        departmentId: typeof dataToUpdate.departmentId === 'string' ? dataToUpdate.departmentId : null,
+        designationId: typeof dataToUpdate.designationId === 'string' ? dataToUpdate.designationId : null,
+        officeLocationId: typeof dataToUpdate.officeLocationId === 'string' ? dataToUpdate.officeLocationId : null,
+        shiftId: typeof dataToUpdate.shiftId === 'string' ? dataToUpdate.shiftId : null,
+        reportingManagerId: typeof dataToUpdate.reportingManagerId === 'string' ? dataToUpdate.reportingManagerId : null,
+      },
+      id,
+    );
+
+    const wasTerminated = EmployeesService.TERMINATED_STATUSES.has(String(employee.employmentStatus));
+    const nextEmploymentStatus = dataToUpdate.employmentStatus
+      ? String(dataToUpdate.employmentStatus)
+      : String(employee.employmentStatus);
+    const becomesTerminated = !wasTerminated && EmployeesService.TERMINATED_STATUSES.has(nextEmploymentStatus);
+    const reactivatedFromTerminated =
+      wasTerminated &&
+      dataToUpdate.employmentStatus !== undefined &&
+      !EmployeesService.TERMINATED_STATUSES.has(nextEmploymentStatus);
+
+    if ((becomesTerminated || reactivatedFromTerminated) && !isSuperAdmin && (employee as any).user) {
+      const targetRoles = ((employee as any).user.roles || []).map((r: any) => r.role.name.toString());
+      if (
+        getHighestRoleRank(targetRoles, (employee as any).user.isSuperAdmin) >=
+        getHighestRoleRank(user.roles, isSuperAdmin)
+      ) {
+        throw new ForbiddenException('You cannot change active status of an account with equal or higher privileges');
+      }
+    }
+
     const updated = await this.prisma.$transaction(async (tx) => {
       const emp = await tx.employee.update({
         where: { id },
@@ -620,6 +820,24 @@ export class EmployeesService {
           },
         },
       });
+
+      if (becomesTerminated) {
+        await this.syncUserAccessForEmploymentTransition(
+          tx,
+          employee as any,
+          'DEACTIVATE',
+          user,
+          `Employee status updated to ${nextEmploymentStatus}`,
+        );
+      } else if (reactivatedFromTerminated) {
+        await this.syncUserAccessForEmploymentTransition(
+          tx,
+          employee as any,
+          'REACTIVATE',
+          user,
+          `Employee status updated to ${nextEmploymentStatus}`,
+        );
+      }
 
       // Keep user.employeeCode in sync
       if (dto.employeeCode && dto.employeeCode !== employee.employeeCode && employee.userId) {
@@ -1309,67 +1527,13 @@ export class EmployeesService {
       });
 
       if (emp.userId) {
-        if (isDeactivating) {
-          const shouldInactivateUser = emp.user?.status === 'ACTIVE' || !emp.user?.status;
-          if (shouldInactivateUser) {
-            await tx.user.update({
-              where: { id: emp.userId },
-              data: { status: 'INACTIVE' },
-            });
-          }
-          await tx.refreshToken?.updateMany?.({
-            where: { userId: emp.userId, isRevoked: false },
-            data: { isRevoked: true },
-          });
-          await tx.auditLog?.create?.({
-            data: {
-              companyId: emp.companyId,
-              actorId: user.id,
-              actorEmail: user.email,
-              action: 'EMPLOYEE_DEACTIVATED',
-              entityName: 'Employee',
-              entityId: id,
-              afterJson: JSON.stringify({ autoDeactivatedUser: shouldInactivateUser }),
-              reason: 'Employee marked TERMINATED',
-            },
-          });
-        } else if (emp.user?.status === 'INACTIVE') {
-          // Only restore login access if the employee deactivation toggle originally set it INACTIVE
-          const lastToggleLog = await tx.auditLog?.findFirst?.({
-            where: {
-              entityName: 'Employee',
-              entityId: id,
-              action: { in: ['EMPLOYEE_DEACTIVATED', 'EMPLOYEE_REACTIVATED'] },
-            },
-            orderBy: { createdAt: 'desc' },
-          });
-          let wasAutoDeactivated = false;
-          if (lastToggleLog?.action === 'EMPLOYEE_DEACTIVATED' && lastToggleLog.afterJson) {
-            try {
-              wasAutoDeactivated = JSON.parse(lastToggleLog.afterJson)?.autoDeactivatedUser === true;
-            } catch {
-              wasAutoDeactivated = false;
-            }
-          }
-          if (wasAutoDeactivated) {
-            await tx.user.update({
-              where: { id: emp.userId },
-              data: { status: 'ACTIVE' },
-            });
-          }
-          await tx.auditLog?.create?.({
-            data: {
-              companyId: emp.companyId,
-              actorId: user.id,
-              actorEmail: user.email,
-              action: 'EMPLOYEE_REACTIVATED',
-              entityName: 'Employee',
-              entityId: id,
-              afterJson: JSON.stringify({ restoredUserAccess: wasAutoDeactivated }),
-              reason: 'Employee reactivated to FULL_TIME',
-            },
-          });
-        }
+        await this.syncUserAccessForEmploymentTransition(
+          tx,
+          emp,
+          isDeactivating ? 'DEACTIVATE' : 'REACTIVATE',
+          user,
+          isDeactivating ? 'Employee marked TERMINATED' : 'Employee reactivated to FULL_TIME',
+        );
       }
 
       return updated;
@@ -1499,6 +1663,22 @@ export class EmployeesService {
         where: { userId: emp.userId! },
         data: { isRevoked: true },
       });
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: emp.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'EMPLOYEE_PASSWORD_RESET',
+          entityName: 'User',
+          entityId: emp.userId!,
+          afterJson: JSON.stringify({
+            employeeId: emp.id,
+            employeeCode: emp.employeeCode,
+            mustChangePassword: true,
+          }),
+          reason: 'Employee password reset by HR/Admin',
+        },
+      });
     });
 
     return {
@@ -1522,6 +1702,12 @@ export class EmployeesService {
       const shift = await this.prisma.shift.findUnique({ where: { id: shiftId } });
       if (!shift) throw new NotFoundException('Shift not found');
       if (!isSuperAdmin && shift.companyId !== scopedCompanyId) {
+        throw new ForbiddenException('Cannot assign shift from another company');
+      }
+      const mismatchedCount = await this.prisma.employee.count?.({
+        where: { id: { in: employeeIds }, companyId: { not: shift.companyId } },
+      });
+      if (mismatchedCount && mismatchedCount > 0) {
         throw new ForbiddenException('Cannot assign shift from another company');
       }
     }
@@ -1561,6 +1747,12 @@ export class EmployeesService {
         throw new NotFoundException('Selected reporting manager not found');
       }
       if (!isSuperAdmin && manager.companyId !== scopedCompanyId) {
+        throw new ForbiddenException('Cannot assign reporting manager from another company');
+      }
+      const mismatchedCount = await this.prisma.employee.count?.({
+        where: { id: { in: employeeIds }, companyId: { not: manager.companyId } },
+      });
+      if (mismatchedCount && mismatchedCount > 0) {
         throw new ForbiddenException('Cannot assign reporting manager from another company');
       }
       finalManagerId = manager.id;
@@ -1613,6 +1805,12 @@ export class EmployeesService {
       const dept = await this.prisma.department.findUnique({ where: { id: resolvedDeptId } });
       if (!dept) throw new NotFoundException('Department not found');
       if (!isSuperAdmin && dept.companyId !== targetCompanyId) {
+        throw new ForbiddenException('Cannot assign department from another company');
+      }
+      const mismatchedCount = await this.prisma.employee.count?.({
+        where: { id: { in: employeeIds }, companyId: { not: dept.companyId } },
+      });
+      if (mismatchedCount && mismatchedCount > 0) {
         throw new ForbiddenException('Cannot assign department from another company');
       }
     } else if (departmentTitle?.trim()) {

@@ -131,6 +131,13 @@ export class AuthService {
       throw new UnauthorizedException(invalidLoginMsg);
     }
 
+    if (
+      user.employee?.employmentStatus &&
+      ['TERMINATED', 'RESIGNED'].includes(String(user.employee.employmentStatus))
+    ) {
+      throw new UnauthorizedException(invalidLoginMsg);
+    }
+
     if (!user.isSuperAdmin && user.company && user.company.status !== 'ACTIVE') {
       throw new ForbiddenException(
         'Organization account is suspended or inactive. Contact your administrator.',
@@ -288,6 +295,15 @@ export class AuthService {
       );
     }
 
+    if (
+      user.employee?.employmentStatus &&
+      ['TERMINATED', 'RESIGNED'].includes(String(user.employee.employmentStatus))
+    ) {
+      throw new UnauthorizedException(
+        'Unable to authenticate this Google account. Please contact HR.',
+      );
+    }
+
     if (!user.isSuperAdmin && user.company && user.company.status !== 'ACTIVE') {
       throw new ForbiddenException(
         'Organization account is suspended or inactive. Contact your administrator.',
@@ -390,6 +406,12 @@ export class AuthService {
         user: {
           include: {
             company: true,
+            employee: {
+              select: {
+                id: true,
+                employmentStatus: true,
+              },
+            },
             roles: {
               include: {
                 role: {
@@ -414,6 +436,13 @@ export class AuthService {
 
     if (!storedToken.user || storedToken.user.status !== 'ACTIVE') {
       throw new UnauthorizedException('User account is inactive or suspended. Please contact HR.');
+    }
+
+    if (
+      storedToken.user.employee?.employmentStatus &&
+      ['TERMINATED', 'RESIGNED'].includes(String(storedToken.user.employee.employmentStatus))
+    ) {
+      throw new UnauthorizedException('Employee access has been terminated. Please contact HR.');
     }
 
     if (
@@ -451,6 +480,7 @@ export class AuthService {
       permissions: Array.from(permissions),
       isSuperAdmin: storedToken.user.isSuperAdmin,
       sid: crypto.randomUUID(),
+      authTime: Date.now(),
     };
 
     const accessToken = this.jwtService.sign(payload);
@@ -520,6 +550,18 @@ export class AuthService {
       data: { isRevoked: true },
     });
 
+    await this.prisma.auditLog?.create?.({
+      data: {
+        companyId: userRecord.companyId,
+        actorId: user.id,
+        actorEmail: userRecord.email,
+        action: 'PASSWORD_CHANGED',
+        entityName: 'User',
+        entityId: user.id,
+        reason: 'User changed account password',
+      },
+    });
+
     return { message: 'Password changed successfully. Please log in with your new password.' };
   }
 
@@ -564,7 +606,11 @@ export class AuthService {
   }
 
   private async generateTokens(payload: any) {
-    const tokenPayload = payload.sid ? payload : { ...payload, sid: crypto.randomUUID() };
+    const tokenPayload = {
+      ...payload,
+      sid: payload.sid || crypto.randomUUID(),
+      authTime: payload.authTime ?? Date.now(),
+    };
     const accessToken = this.jwtService.sign(tokenPayload);
 
     const rawRefreshToken = crypto.randomBytes(40).toString('hex');
