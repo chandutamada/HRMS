@@ -43,7 +43,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         status: true,
         isSuperAdmin: true,
         companyId: true,
-        company: { select: { code: true } },
+        company: { select: { code: true, status: true } },
         employee: { select: { id: true, officeLocationId: true } },
         roles: {
           select: {
@@ -64,6 +64,10 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     if (!user || user.status !== 'ACTIVE') {
       throw new UnauthorizedException('Account is inactive, suspended, or does not exist');
+    }
+
+    if (!user.isSuperAdmin && user.company && user.company.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Company account is suspended or inactive');
     }
 
     const roles = user.roles.map((r) => r.role.name.toString());

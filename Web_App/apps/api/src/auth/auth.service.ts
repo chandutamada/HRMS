@@ -131,6 +131,12 @@ export class AuthService {
       throw new UnauthorizedException(invalidLoginMsg);
     }
 
+    if (!user.isSuperAdmin && user.company && user.company.status !== 'ACTIVE') {
+      throw new ForbiddenException(
+        'Organization account is suspended or inactive. Contact your administrator.',
+      );
+    }
+
     this.failedLogins.delete(lockKey);
 
     // 3. Extract roles and permissions
@@ -282,6 +288,12 @@ export class AuthService {
       );
     }
 
+    if (!user.isSuperAdmin && user.company && user.company.status !== 'ACTIVE') {
+      throw new ForbiddenException(
+        'Organization account is suspended or inactive. Contact your administrator.',
+      );
+    }
+
     // 2. Extract roles and permissions
     const roles = user.roles.map((r) => r.role.name.toString());
     const permissions = new Set<string>();
@@ -398,6 +410,18 @@ export class AuthService {
 
     if (!storedToken || storedToken.isRevoked || storedToken.expiresAt < new Date()) {
       throw new UnauthorizedException('Refresh token is invalid or expired. Please login again.');
+    }
+
+    if (!storedToken.user || storedToken.user.status !== 'ACTIVE') {
+      throw new UnauthorizedException('User account is inactive or suspended. Please contact HR.');
+    }
+
+    if (
+      !storedToken.user.isSuperAdmin &&
+      storedToken.user.company &&
+      storedToken.user.company.status !== 'ACTIVE'
+    ) {
+      throw new ForbiddenException('Organization account is suspended or inactive.');
     }
 
     // Revoke current token

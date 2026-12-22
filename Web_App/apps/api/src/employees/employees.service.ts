@@ -263,10 +263,13 @@ export class EmployeesService {
   }
 
   async create(dto: CreateEmployeeDto, user: AuthenticatedUser) {
-    const targetCompanyId =
-      dto.companyId ||
-      user.activeCompanyId ||
-      user.companyId;
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    if (!isSuperAdmin && dto.companyId && dto.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot create employee in another company');
+    }
+    const targetCompanyId = isSuperAdmin
+      ? dto.companyId || user.activeCompanyId || user.companyId
+      : user.companyId;
 
     if (!targetCompanyId) {
       throw new BadRequestException('Target Company ID is required to create an employee');
@@ -1183,25 +1186,27 @@ export class EmployeesService {
 
     for (const empDto of employees) {
       try {
-        // Check if employee with employeeCode or email already exists
+        // Scope existing check strictly to targetCompanyId so cross-company emails/codes are not leaked or blocked
+        const scopedDto: CreateEmployeeDto = isSuperAdmin
+          ? { ...empDto, companyId: empDto.companyId || targetCompanyId }
+          : { ...empDto, companyId: targetCompanyId };
+
         const existingEmp = await this.prisma.employee.findFirst({
           where: {
+            companyId: scopedDto.companyId,
             OR: [
-              { employeeCode: empDto.employeeCode },
-              { email: empDto.email },
+              { employeeCode: scopedDto.employeeCode },
+              { email: scopedDto.email },
             ],
           },
         });
 
         if (existingEmp) {
-          if (!isSuperAdmin && existingEmp.companyId !== user.companyId) {
-            throw new ForbiddenException('Cannot modify an employee from another company');
-          }
-          await this.updateFromBulk(existingEmp.id, empDto, targetCompanyId, isSuperAdmin);
+          await this.updateFromBulk(existingEmp.id, scopedDto, scopedDto.companyId, isSuperAdmin);
           results.updatedCount++;
           results.successCount++;
         } else {
-          await this.create(empDto, user);
+          await this.create(scopedDto, user);
           results.successCount++;
         }
       } catch (err: any) {
@@ -1295,9 +1300,28 @@ export class EmployeesService {
     }
 
     const nextStatus = emp.employmentStatus === 'TERMINATED' ? 'FULL_TIME' : 'TERMINATED';
-    return this.prisma.employee.update({
-      where: { id },
-      data: { employmentStatus: nextStatus as any },
+    const isDeactivating = nextStatus === 'TERMINATED';
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.employee.update({
+        where: { id },
+        data: { employmentStatus: nextStatus as any },
+      });
+
+      if (emp.userId) {
+        await tx.user.update({
+          where: { id: emp.userId },
+          data: { status: isDeactivating ? 'INACTIVE' : 'ACTIVE' },
+        });
+        if (isDeactivating) {
+          await tx.refreshToken?.updateMany?.({
+            where: { userId: emp.userId, isRevoked: false },
+            data: { isRevoked: true },
+          });
+        }
+      }
+
+      return updated;
     });
   }
 
@@ -1322,8 +1346,37 @@ export class EmployeesService {
       }
     }
 
-    // Cascade deletes in transaction
+    const finalizedPayrollCount =
+      (await this.prisma.payrollRecord?.count?.({
+        where: { employeeId: id, status: 'FINALIZED' },
+      })) || 0;
+    if (finalizedPayrollCount > 0) {
+      throw new BadRequestException(
+        'Cannot permanently delete an employee with finalized payroll records. Deactivate the employee instead so statutory records are preserved.',
+      );
+    }
+
+    // Cascade deletes in transaction & write mandatory audit record
     await this.prisma.$transaction(async (tx) => {
+      await tx.auditLog?.create?.({
+        data: {
+          companyId: emp.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'EMPLOYEE_PERMANENTLY_DELETED',
+          entityName: 'Employee',
+          entityId: id,
+          beforeJson: JSON.stringify({
+            id: emp.id,
+            employeeCode: emp.employeeCode,
+            firstName: emp.firstName,
+            lastName: emp.lastName,
+            email: emp.email,
+            userId: emp.userId,
+          }),
+          reason: 'Permanent employee deletion executed by HR/Admin',
+        },
+      });
       await tx.attendanceEvent.deleteMany({ where: { employeeId: id } });
       await tx.attendanceRecord.deleteMany({ where: { employeeId: id } });
       await tx.leaveBalance.deleteMany({ where: { employeeId: id } });

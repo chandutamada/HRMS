@@ -16,7 +16,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth, ApiConsumes } from '@nestjs/swagg
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
 import { EmployeesService } from './employees.service';
-import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
+import { CreateEmployeeDto, UpdateEmployeeDto, BulkCreateEmployeesDto } from './dto/employee.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -208,10 +208,10 @@ export class EmployeesController {
   @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @ApiOperation({ summary: 'Bulk onboard employees (from Excel/CSV import)' })
   bulkCreate(
-    @Body('employees') employees: CreateEmployeeDto[],
+    @Body() body: BulkCreateEmployeesDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.employeesService.bulkCreate(employees, user);
+    return this.employeesService.bulkCreate(body.employees, user);
   }
 
   @Put(':id')

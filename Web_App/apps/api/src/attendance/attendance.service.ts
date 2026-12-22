@@ -1723,6 +1723,29 @@ export class AttendanceService {
     });
   }
 
+  private resolveReportEmployeeScope(
+    user: AuthenticatedUser,
+    companyIdQuery?: string,
+  ): { companyId?: string; employeeId?: string } {
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    const isHr = Boolean(
+      isSuperAdmin ||
+        user.roles?.includes('HR_ADMIN') ||
+        user.roles?.includes('HR_MANAGER'),
+    );
+    const companyId = isSuperAdmin
+      ? companyIdQuery || user.activeCompanyId || undefined
+      : user.companyId || undefined;
+
+    if (!isHr) {
+      if (!user.employeeId) {
+        throw new ForbiddenException('Only HR admins can view company attendance reports');
+      }
+      return { companyId, employeeId: user.employeeId };
+    }
+    return { companyId };
+  }
+
   async getInOutReport(reportDate: string, user: AuthenticatedUser, companyIdQuery?: string) {
     const targetDate = reportDate ? new Date(reportDate) : new Date();
     targetDate.setHours(0, 0, 0, 0);
@@ -1730,10 +1753,14 @@ export class AttendanceService {
     const nextDate = new Date(targetDate);
     nextDate.setDate(nextDate.getDate() + 1);
 
-    const companyId = companyIdQuery || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+    const scope = this.resolveReportEmployeeScope(user, companyIdQuery);
 
     const employees = await this.prisma.employee.findMany({
-      where: companyId ? { companyId, employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] } } : { employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] } },
+      where: {
+        ...(scope.companyId ? { companyId: scope.companyId } : {}),
+        ...(scope.employeeId ? { id: scope.employeeId } : {}),
+        employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
+      },
       include: {
         department: true,
         attendanceRecords: {
@@ -1791,10 +1818,14 @@ export class AttendanceService {
     const nextDate = new Date(targetDate);
     nextDate.setDate(nextDate.getDate() + 1);
 
-    const companyId = companyIdQuery || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+    const scope = this.resolveReportEmployeeScope(user, companyIdQuery);
 
     const employees = await this.prisma.employee.findMany({
-      where: companyId ? { companyId, employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] } } : { employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] } },
+      where: {
+        ...(scope.companyId ? { companyId: scope.companyId } : {}),
+        ...(scope.employeeId ? { id: scope.employeeId } : {}),
+        employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
+      },
       include: {
         department: true,
         designation: true,
@@ -1856,10 +1887,14 @@ export class AttendanceService {
     const end = new Date(year, month, 1);
     const totalWorkingDays = 22; // Typical standard working days
 
-    const companyId = companyIdQuery || user.activeCompanyId || (user.isSuperAdmin ? undefined : user.companyId);
+    const scope = this.resolveReportEmployeeScope(user, companyIdQuery);
 
     const employees = await this.prisma.employee.findMany({
-      where: companyId ? { companyId, employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] } } : { employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] } },
+      where: {
+        ...(scope.companyId ? { companyId: scope.companyId } : {}),
+        ...(scope.employeeId ? { id: scope.employeeId } : {}),
+        employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
+      },
       include: {
         department: true,
         designation: true,

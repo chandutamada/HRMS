@@ -25,6 +25,8 @@ import { TrackingService } from '../tracking/tracking.service';
 import { ShiftsController } from '../employees/shifts.controller';
 import { CreateShiftDto } from '../employees/dto/shift.dto';
 import { EmployeesService } from '../employees/employees.service';
+import { BulkCreateEmployeesDto } from '../employees/dto/employee.dto';
+import { CreateSalaryStructureDto, OverridePayrollItemDto } from '../payroll/dto/payroll.dto';
 import { HelpdeskService } from '../helpdesk/helpdesk.service';
 import { LeaveService } from '../leave/leave.service';
 import { ReportsService } from '../reports/reports.service';
@@ -1411,8 +1413,15 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     const prismaMock: any = {
       employee: {
         findUnique: jest.fn(async () => ({ ...empRow })),
-        findFirst: jest.fn(async () => ({ id: 'emp-other', companyId: 'comp-2', employeeCode: 'GT001', email: 'a@comp2.com' })),
+        findFirst: jest.fn(async ({ where }: any) =>
+          where?.companyId === 'comp-2'
+            ? { id: 'emp-other', companyId: 'comp-2', employeeCode: 'GT001', email: 'a@comp2.com' }
+            : null,
+        ),
         update: jest.fn(async ({ data }: any) => Object.assign(empRow, data)),
+      },
+      user: {
+        findUnique: jest.fn(async () => ({ id: 'u-other', email: 'a@comp2.com' })),
       },
       auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-1' }) },
       $transaction: jest.fn(async (cb: any) => cb(prismaMock)),
@@ -1425,15 +1434,20 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     expect(empRow.workLocationType).toBe('ON_SITE');
     expect(empRow.employmentType).toBe('OFFICE');
 
-    // bulkCreate must not update an existing employee belonging to another company
+    // bulkCreate scopes existing employee lookup by caller's companyId (cannot leak or update comp-2)
     const empService = new EmployeesService(prismaMock);
     const bulkRes = await empService.bulkCreate(
       [{ employeeCode: 'GT001', email: 'a@comp2.com', firstName: 'Hack', lastName: 'User' } as any],
       hr1,
     );
+    expect(prismaMock.employee.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ companyId: 'comp-1' }),
+      }),
+    );
     expect(bulkRes.failedCount).toBe(1);
     expect(bulkRes.updatedCount).toBe(0);
-    expect(bulkRes.errors[0].error).toContain('another company');
+    expect(bulkRes.errors[0].error).toContain('already exists');
   });
 
   // #4 TrackingController.receiveFieldPing rejects forged employeeId telemetry injection
@@ -1766,5 +1780,234 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
       expect.objectContaining({ message: 'Internal server error' }),
     );
     expect(jsonMock.mock.calls[0][0].requestId).toBeTruthy();
+  });
+
+  // Bug #1 & Bug #2 & Bug #6: HR role enforcement on attendance reports, validated bulk DTO, & cross-company account creation lock
+  it('#9 locks attendance inout/daily/monthly to HR roles and blocks cross-company bulkCreate onboarding', async () => {
+    for (const method of ['getInOutReport', 'getDailyReport', 'getMonthlyReport'] as const) {
+      const roles = Reflect.getMetadata(ROLES_KEY, (AttendanceController.prototype as any)[method]);
+      expect(roles).toEqual(['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER']);
+    }
+
+    // Service-level defense-in-depth: plain EMPLOYEE calling getDailyReport is restricted to their own employeeId
+    const attFindMany = jest.fn().mockResolvedValue([]);
+    const attSvc = new AttendanceService({ employee: { findMany: attFindMany } } as any);
+    await attSvc.getDailyReport('2026-12-22', {
+      id: 'u-emp-1',
+      employeeId: 'emp-1',
+      companyId: 'comp-1',
+      roles: ['EMPLOYEE'],
+    } as any);
+    expect(attFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 'emp-1', companyId: 'comp-1' }),
+      }),
+    );
+
+    // BulkCreateEmployeesDto rejects malformed nested items
+    const badBulkDto = plainToInstance(BulkCreateEmployeesDto, {
+      employees: [{ employeeCode: '', firstName: 'A', lastName: 'B', email: 'not-an-email' }],
+    });
+    const bulkErrors = await validate(badBulkDto);
+    expect(bulkErrors.length).toBeGreaterThan(0);
+
+    // Non-super-admin HR passing forged dto.companyId = 'comp-other' is rejected on create & stripped to user.companyId in bulkCreate
+    const empSvc = new EmployeesService({
+      employee: { findFirst: jest.fn().mockResolvedValue(null), findUnique: jest.fn().mockResolvedValue(null) },
+    } as any);
+    const hrCaller: any = { id: 'hr-1', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+    await expect(
+      empSvc.create(
+        { employeeCode: 'C2', firstName: 'X', lastName: 'Y', email: 'x@comp2.com', joiningDate: '2026-12-22', companyId: 'comp-2' } as any,
+        hrCaller,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    const createSpy = jest.spyOn(empSvc, 'create').mockResolvedValue({ id: 'new-1' } as any);
+    try {
+      await empSvc.bulkCreate(
+        [{ employeeCode: 'C3', firstName: 'X', lastName: 'Y', email: 'x3@co.com', joiningDate: '2026-12-22', companyId: 'comp-2' } as any],
+        hrCaller,
+      );
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ companyId: 'comp-1' }),
+        hrCaller,
+      );
+    } finally {
+      createSpy.mockRestore();
+    }
+  });
+
+  // Bug #3 & Bug #5: Suspended company blocks login/JWT/refresh, and deactivated user revokes tokens & blocks refresh
+  it('#10 enforces active Company.status and User.status across login, JWT validate, refreshToken, and deactivate', async () => {
+    const passHash = await require('bcrypt').hash('StrongPass123!', 4);
+    const suspendedCompany = { id: 'comp-susp', status: 'SUSPENDED' };
+
+    const findFirstUser = jest.fn().mockResolvedValue({
+      id: 'u-1',
+      email: 'u@susp.com',
+      passwordHash: passHash,
+      status: 'ACTIVE',
+      isSuperAdmin: false,
+      companyId: 'comp-susp',
+      company: suspendedCompany,
+      roles: [],
+    });
+    const authSvc = new AuthService({ user: { findFirst: findFirstUser } } as any, {} as any, {} as any);
+    await expect(
+      authSvc.login({ identifier: 'u@susp.com', password: 'StrongPass123!' }, '10.0.0.5'),
+    ).rejects.toThrow(ForbiddenException);
+
+    // JwtStrategy rejects suspended company for regular user, allows SUPER_ADMIN
+    const jwtFindUnique = jest.fn().mockResolvedValue({
+      id: 'u-1',
+      email: 'u@susp.com',
+      status: 'ACTIVE',
+      isSuperAdmin: false,
+      companyId: 'comp-susp',
+      company: suspendedCompany,
+      employee: null,
+      roles: [],
+    });
+    const strategy = new JwtStrategy(
+      { getOrThrow: () => 'test-secret-with-enough-length-32chars' } as any,
+      { user: { findUnique: jwtFindUnique } } as any,
+    );
+    await expect(
+      strategy.validate({ sub: 'u-1', email: 'u@susp.com', roles: ['EMPLOYEE'], permissions: [], isSuperAdmin: false }),
+    ).rejects.toThrow(UnauthorizedException);
+
+    // refreshToken rejects inactive users & suspended companies
+    const refreshFindUnique = jest.fn().mockResolvedValue({
+      id: 'rt-1',
+      isRevoked: false,
+      expiresAt: new Date(Date.now() + 60000),
+      user: {
+        id: 'u-1',
+        status: 'INACTIVE',
+        isSuperAdmin: false,
+        company: { id: 'comp-1', status: 'ACTIVE' },
+        roles: [],
+      },
+    });
+    const authRefreshSvc = new AuthService(
+      { refreshToken: { findUnique: refreshFindUnique } } as any,
+      {} as any,
+      {} as any,
+    );
+    await expect(
+      authRefreshSvc.refreshToken({ refreshToken: 'raw-token' }),
+    ).rejects.toThrow(UnauthorizedException);
+
+    // deactivate syncs user.status = INACTIVE and revokes refreshTokens
+    const deactPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-1',
+          userId: 'u-1',
+          companyId: 'comp-1',
+          employmentStatus: 'FULL_TIME',
+          user: { isSuperAdmin: false, roles: [{ role: { name: 'EMPLOYEE' } }] },
+        }),
+        update: jest.fn().mockResolvedValue({ id: 'emp-1', employmentStatus: 'TERMINATED' }),
+      },
+      user: { update: jest.fn().mockResolvedValue({ id: 'u-1', status: 'INACTIVE' }) },
+      refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
+      $transaction: jest.fn(async (cb: any) => cb(deactPrisma)),
+    };
+    const empSvc = new EmployeesService(deactPrisma);
+    await empSvc.deactivate('emp-1', {
+      id: 'hr-1',
+      companyId: 'comp-1',
+      isSuperAdmin: false,
+      roles: ['HR_ADMIN'],
+    } as any);
+    expect(deactPrisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'u-1' },
+      data: { status: 'INACTIVE' },
+    });
+    expect(deactPrisma.refreshToken.updateMany).toHaveBeenCalledWith({
+      where: { userId: 'u-1', isRevoked: false },
+      data: { isRevoked: true },
+    });
+  });
+
+  // Bug #4 & Bug #7: deletePermanently audit trail + finalized payroll protection, and non-negative payroll DTO amounts
+  it('#11 blocks deleting employee with finalized payroll, audits permanent deletes, and rejects negative payroll amounts', async () => {
+    const finalizedPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-1',
+          userId: 'u-1',
+          companyId: 'comp-1',
+          employeeCode: 'E001',
+          firstName: 'A',
+          lastName: 'B',
+          email: 'a@b.com',
+          user: { isSuperAdmin: false, roles: [{ role: { name: 'EMPLOYEE' } }] },
+        }),
+      },
+      payrollRecord: { count: jest.fn().mockResolvedValue(1) },
+    };
+    const empSvcFinal = new EmployeesService(finalizedPrisma);
+    await expect(
+      empSvcFinal.deletePermanently('emp-1', { id: 'hr-1', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] } as any),
+    ).rejects.toThrow(BadRequestException);
+
+    // Unfinalized employee deletion creates AuditLog entry before cascade delete
+    const cleanPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-2',
+          userId: 'u-2',
+          companyId: 'comp-1',
+          employeeCode: 'E002',
+          firstName: 'C',
+          lastName: 'D',
+          email: 'c@d.com',
+          user: { isSuperAdmin: false, roles: [{ role: { name: 'EMPLOYEE' } }] },
+        }),
+        delete: jest.fn().mockResolvedValue({ id: 'emp-2' }),
+      },
+      payrollRecord: { count: jest.fn().mockResolvedValue(0), deleteMany: jest.fn() },
+      attendanceEvent: { deleteMany: jest.fn() },
+      attendanceRecord: { deleteMany: jest.fn() },
+      leaveBalance: { deleteMany: jest.fn() },
+      leaveApplication: { deleteMany: jest.fn() },
+      salaryStructure: { deleteMany: jest.fn() },
+      userRole: { deleteMany: jest.fn() },
+      refreshToken: { deleteMany: jest.fn() },
+      user: { delete: jest.fn() },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-del-1' }) },
+      $transaction: jest.fn(async (cb: any) => cb(cleanPrisma)),
+    };
+    const empSvcClean = new EmployeesService(cleanPrisma);
+    await empSvcClean.deletePermanently('emp-2', { id: 'hr-1', email: 'hr@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] } as any);
+    expect(cleanPrisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ action: 'EMPLOYEE_PERMANENTLY_DELETED', entityId: 'emp-2' }),
+      }),
+    );
+
+    // Negative salary / deduction amounts rejected by DTO validation
+    const negSalaryDto = plainToInstance(CreateSalaryStructureDto, {
+      employeeId: 'emp-1',
+      basicSalary: -5000,
+      hra: 1000,
+      conveyance: 0,
+      specialAllowance: 0,
+      epfEmployee: -100,
+      professionalTax: 0,
+    });
+    const salaryErrors = await validate(negSalaryDto);
+    expect(salaryErrors.length).toBeGreaterThanOrEqual(2);
+
+    const negOverrideDto = plainToInstance(OverridePayrollItemDto, {
+      recordId: 'rec-1',
+      netSalary: -1,
+      reason: 'Invalid negative net',
+    });
+    const overrideErrors = await validate(negOverrideDto);
+    expect(overrideErrors.length).toBeGreaterThan(0);
   });
 });

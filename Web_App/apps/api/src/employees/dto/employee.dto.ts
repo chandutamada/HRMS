@@ -6,8 +6,12 @@ import {
   IsOptional,
   IsEnum,
   IsDateString,
+  IsArray,
+  ValidateNested,
+  ArrayMinSize,
   MinLength,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { EmploymentStatus, Gender, WorkLocationType, EmploymentType } from '@prisma/client';
 
 export class CreateEmployeeDto {
@@ -283,4 +287,13 @@ export class UpdateEmployeeDto {
   @IsOptional()
   @IsString()
   emergencyContactRelation?: string;
+}
+
+export class BulkCreateEmployeesDto {
+  @ApiProperty({ type: [CreateEmployeeDto] })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => CreateEmployeeDto)
+  employees: CreateEmployeeDto[];
 }

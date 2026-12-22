@@ -161,6 +161,7 @@ export class AttendanceController {
   }
 
   @Get('inout')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @ApiOperation({ summary: 'Get employee In/Out report for a specific date' })
   getInOutReport(
     @Query('report_date') reportDate: string,
@@ -171,6 +172,7 @@ export class AttendanceController {
   }
 
   @Get('daily')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @ApiOperation({ summary: 'Get daily attendance report with check-in/out times' })
   getDailyReport(
     @Query('report_date') reportDate: string,
@@ -181,6 +183,7 @@ export class AttendanceController {
   }
 
   @Get('monthly')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER')
   @ApiOperation({ summary: 'Get monthly attendance summary per employee' })
   getMonthlyReport(
     @Query('month') month: string,
