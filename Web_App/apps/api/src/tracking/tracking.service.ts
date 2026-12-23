@@ -412,6 +412,7 @@ export class TrackingService {
         },
       },
       orderBy: { employeeCode: 'asc' },
+      take: 500,
     });
 
     const isOfficeHoursActive = this.isWithinOfficeHours();
@@ -513,19 +514,33 @@ export class TrackingService {
    * Sync Field Tracking Session (Route Points & Checkpoints)
    */
   async batchSyncBreadcrumbs(points: any[], user: AuthenticatedUser) {
-    if (!points || points.length === 0) {
+    if (!Array.isArray(points) || points.length === 0) {
       return { success: true, count: 0, message: 'No points to sync' };
     }
+    if (points.length > 5000) {
+      throw new BadRequestException('Cannot sync more than 5000 breadcrumbs in a single batch');
+    }
 
-    const routePoints: RoutePointDto[] = points.map((p) => ({
-      lat: Number(p.latitude ?? p.lat),
-      lng: Number(p.longitude ?? p.lng),
-      alt: p.altitude != null ? Number(p.altitude) : (p.alt != null ? Number(p.alt) : undefined),
-      speed: p.speed != null ? Number(p.speed) : undefined,
-      accuracy: p.accuracy != null ? Number(p.accuracy) : undefined,
-      heading: p.heading != null ? Number(p.heading) : undefined,
-      ts: p.timestamp ? (typeof p.timestamp === 'number' ? p.timestamp : new Date(p.timestamp).getTime()) : Date.now(),
-    }));
+    const routePoints: RoutePointDto[] = [];
+    for (const p of points) {
+      const lat = Number(p?.latitude ?? p?.lat);
+      const lng = Number(p?.longitude ?? p?.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        continue;
+      }
+      routePoints.push({
+        lat,
+        lng,
+        alt: p.altitude != null && Number.isFinite(Number(p.altitude)) ? Number(p.altitude) : (p.alt != null && Number.isFinite(Number(p.alt)) ? Number(p.alt) : undefined),
+        speed: p.speed != null && Number.isFinite(Number(p.speed)) && Number(p.speed) >= 0 ? Number(p.speed) : undefined,
+        accuracy: p.accuracy != null && Number.isFinite(Number(p.accuracy)) && Number(p.accuracy) >= 0 ? Number(p.accuracy) : undefined,
+        ts: p.timestamp ? (typeof p.timestamp === 'number' ? p.timestamp : new Date(p.timestamp).getTime()) : Date.now(),
+      });
+    }
+
+    if (routePoints.length === 0) {
+      return { success: true, count: 0, message: 'No valid coordinates to sync' };
+    }
 
     const sessionId = `batch-${user.id}-${Date.now()}`;
     return this.syncSession({
@@ -541,6 +556,16 @@ export class TrackingService {
   }
 
   async syncSession(dto: SessionSyncRequestDto, user: AuthenticatedUser) {
+    if (!dto?.id || typeof dto.id !== 'string' || !dto.id.trim()) {
+      throw new BadRequestException('Valid session id is required');
+    }
+    if (Array.isArray(dto.routePoints) && dto.routePoints.length > 5000) {
+      throw new BadRequestException('routePoints exceeds limit of 5000');
+    }
+    if (Array.isArray(dto.checkpoints) && dto.checkpoints.length > 500) {
+      throw new BadRequestException('checkpoints exceeds limit of 500');
+    }
+
     let employee = null;
     if (user.employeeId) {
       employee = await this.prisma.employee.findUnique({
@@ -555,6 +580,25 @@ export class TrackingService {
     const startTime = this.parseTimestamp(dto.startTime);
     const endTime = dto.endTime ? this.parseTimestamp(dto.endTime) : null;
     const isOfficeHours = this.isWithinOfficeHours(undefined, startTime);
+
+    // Compute route distance server-side rather than trusting client-supplied distanceKm
+    let computedMeters = 0;
+    const validRoutePoints = (dto.routePoints || []).filter(
+      (pt) => Number.isFinite(pt.lat) && Number.isFinite(pt.lng) && pt.lat >= -90 && pt.lat <= 90 && pt.lng >= -180 && pt.lng <= 180,
+    );
+    for (let i = 1; i < validRoutePoints.length; i++) {
+      const seg = calculateHaversineDistance(
+        validRoutePoints[i - 1].lat,
+        validRoutePoints[i - 1].lng,
+        validRoutePoints[i].lat,
+        validRoutePoints[i].lng,
+      );
+      // Ignore single-hop telemetry teleportation > 10km unless elapsed time is proportional
+      if (seg <= 10000) {
+        computedMeters += seg;
+      }
+    }
+    const serverDistanceKm = Number((computedMeters / 1000).toFixed(2));
 
     return this.prisma.$transaction(async (tx) => {
       const existingSession = await tx.trackingSession.findUnique({
@@ -575,16 +619,16 @@ export class TrackingService {
           companyId: user.companyId || null,
           startTime,
           endTime,
-          distanceKm: dto.distanceKm ?? 0.0,
-          areaName: dto.areaName ?? null,
-          state: dto.state ?? null,
+          distanceKm: serverDistanceKm,
+          areaName: dto.areaName ? String(dto.areaName).slice(0, 200) : null,
+          state: dto.state ? String(dto.state).slice(0, 100) : null,
           isOfficeHours,
         },
         update: {
           endTime,
-          distanceKm: dto.distanceKm ?? 0.0,
-          areaName: dto.areaName ?? null,
-          state: dto.state ?? null,
+          distanceKm: serverDistanceKm,
+          areaName: dto.areaName ? String(dto.areaName).slice(0, 200) : null,
+          state: dto.state ? String(dto.state).slice(0, 100) : null,
           isOfficeHours,
           updatedAt: new Date(),
         },
@@ -1060,8 +1104,11 @@ export class TrackingService {
    * Get formatted Google Maps Timeline data for an employee on a given date
    */
   async getTimelineData(employeeId: string, dateStr?: string, user?: AuthenticatedUser) {
+    if (!employeeId?.trim()) {
+      throw new BadRequestException('employeeId query parameter is required');
+    }
     const employee = await this.prisma.employee.findUnique({
-      where: { id: employeeId },
+      where: { id: employeeId.trim() },
       include: {
         officeLocation: true,
         department: true,
@@ -1082,6 +1129,9 @@ export class TrackingService {
     }
 
     const targetDate = dateStr ? new Date(dateStr) : new Date();
+    if (Number.isNaN(targetDate.getTime())) {
+      throw new BadRequestException('Invalid date parameter');
+    }
     const startOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 0, 0, 0);
     const endOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 23, 59, 59);
 
@@ -1095,8 +1145,8 @@ export class TrackingService {
         },
       },
       include: {
-        routePoints: { orderBy: { timestamp: 'asc' } },
-        checkpoints: { orderBy: { pointIndex: 'asc' } },
+        routePoints: { orderBy: { timestamp: 'asc' }, take: 5000 },
+        checkpoints: { orderBy: { pointIndex: 'asc' }, take: 500 },
       },
     });
 

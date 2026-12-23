@@ -6,6 +6,7 @@ import 'leaflet/dist/leaflet.css';
 import { io, Socket } from 'socket.io-client';
 import { MapPin, Navigation, Clock, Battery, Activity } from 'lucide-react';
 import { api } from '@/lib/api';
+import { escapeHtml } from '@/lib/sanitize';
 
 interface StopItem {
   index: number;
@@ -133,10 +134,10 @@ export default function FieldTrackingView({
               const stopMarker = L.marker([stop.lat, stop.lng], { icon: stopIcon })
                 .bindPopup(`
                   <div style="font-size:12px;font-family:sans-serif;padding:3px;">
-                    <b style="color:#b91c1c;">📍 Stop #${stop.index}</b> (${stop.durationFormatted})<br/>
-                    <span style="color:#334155;">${stop.address}</span><br/>
+                    <b style="color:#b91c1c;">📍 Stop #${escapeHtml(stop.index)}</b> (${escapeHtml(stop.durationFormatted)})<br/>
+                    <span style="color:#334155;">${escapeHtml(stop.address)}</span><br/>
                     <div style="margin-top:4px;font-size:10px;color:#64748b;border-top:1px solid #e2e8f0;padding-top:2px;">
-                      Arrival: <b>${stop.arrivalIst}</b> • Departure: <b>${stop.departureIst}</b>
+                      Arrival: <b>${escapeHtml(stop.arrivalIst)}</b> • Departure: <b>${escapeHtml(stop.departureIst)}</b>
                     </div>
                   </div>
                 `)
@@ -211,12 +212,12 @@ export default function FieldTrackingView({
             });
 
             markerRef.current = L.marker(latLng, { icon: liveIcon })
-              .bindPopup(`<b>${telemetry.employeeName || employeeCode}</b><br/>Speed: ${telemetry.speedKmh} km/h`)
+              .bindPopup(`<b>${escapeHtml(telemetry.employeeName || employeeCode)}</b><br/>Speed: ${escapeHtml(telemetry.speedKmh)} km/h`)
               .addTo(mapRef.current);
           } else {
             markerRef.current.setLatLng(latLng);
             markerRef.current.setPopupContent(
-              `<b>${telemetry.employeeName || employeeCode}</b><br/>Status: ${isMoving ? 'In Transit' : 'Stationary at Site'}<br/>Speed: ${telemetry.speedKmh} km/h`
+              `<b>${escapeHtml(telemetry.employeeName || employeeCode)}</b><br/>Status: ${isMoving ? 'In Transit' : 'Stationary at Site'}<br/>Speed: ${escapeHtml(telemetry.speedKmh)} km/h`
             );
           }
         }

@@ -117,9 +117,14 @@ export class CircularsService {
   }
 
   async findAll(user: AuthenticatedUser) {
-    let whereClause: any = { status: CircularStatus.PUBLISHED };
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    if (!isSuperAdmin && !user.companyId) {
+      return [];
+    }
 
-    if (!user.isSuperAdmin && user.companyId) {
+    const whereClause: any = { status: CircularStatus.PUBLISHED };
+
+    if (!isSuperAdmin && user.companyId) {
       whereClause.targetCompanies = {
         some: {
           companyId: user.companyId,
@@ -131,6 +136,7 @@ export class CircularsService {
       where: whereClause,
       include: {
         targetCompanies: {
+          where: !isSuperAdmin && user.companyId ? { companyId: user.companyId } : undefined,
           include: {
             company: {
               select: { id: true, code: true, name: true },
@@ -148,12 +154,14 @@ export class CircularsService {
         },
       },
       orderBy: { createdAt: 'desc' },
+      take: 100,
     });
 
     return circulars.map((c) => ({
       ...c,
+      ...(isSuperAdmin ? {} : { _count: undefined }),
       isAcknowledged: user.employeeId ? (c.acknowledgements?.length || 0) > 0 : false,
-      acknowledgedAt: user.employeeId && c.acknowledgements?.[0]?.acknowledgedAt || null,
+      acknowledgedAt: (user.employeeId && c.acknowledgements?.[0]?.acknowledgedAt) || null,
       targetCompanyNames: c.targetCompanies.map((tc) => tc.company.name),
       targetCompanyCodes: c.targetCompanies.map((tc) => tc.company.code),
     }));
@@ -171,6 +179,10 @@ export class CircularsService {
 
     if (!circular) {
       throw new NotFoundException('Circular not found');
+    }
+
+    if (circular.status !== CircularStatus.PUBLISHED) {
+      throw new BadRequestException('Cannot acknowledge an unpublished circular');
     }
 
     // Verify company eligibility

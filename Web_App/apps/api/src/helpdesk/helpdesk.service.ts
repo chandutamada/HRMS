@@ -12,6 +12,7 @@ import {
 } from './dto/helpdesk.dto';
 import { AuthenticatedUser } from '../common/decorators/current-user.decorator';
 import { TicketStatus } from '@prisma/client';
+import * as crypto from 'crypto';
 
 @Injectable()
 export class HelpdeskService {
@@ -22,8 +23,8 @@ export class HelpdeskService {
       throw new BadRequestException('Employee profile required');
     }
 
-    const ticketCount = await this.prisma.helpdeskTicket.count();
-    const ticketNumber = `TICK-${new Date().getFullYear()}-${String(ticketCount + 1).padStart(4, '0')}`;
+    const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const ticketNumber = `TICK-${new Date().getFullYear()}-${suffix}`;
 
     return this.prisma.helpdeskTicket.create({
       data: {
@@ -42,12 +43,16 @@ export class HelpdeskService {
   async findAll(user: AuthenticatedUser, companyIdQuery?: string) {
     const isHrOrAdmin =
       user.isSuperAdmin ||
+      user.roles.includes('SUPER_ADMIN') ||
       user.roles.includes('HR_ADMIN') ||
       user.roles.includes('HR_MANAGER');
 
     const where: any = {};
 
     if (!isHrOrAdmin) {
+      if (!user.employeeId) {
+        return [];
+      }
       // Regular employee: only their own tickets
       where.employeeId = user.employeeId;
     } else {
@@ -76,10 +81,17 @@ export class HelpdeskService {
         },
       },
       orderBy: { createdAt: 'desc' },
+      take: 100,
     });
   }
 
   async findOne(id: string, user: AuthenticatedUser) {
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    const isHrOrAdmin =
+      isSuperAdmin ||
+      user.roles.includes('HR_ADMIN') ||
+      user.roles.includes('HR_MANAGER');
+
     const ticket = await this.prisma.helpdeskTicket.findUnique({
       where: { id },
       include: {
@@ -101,6 +113,7 @@ export class HelpdeskService {
           },
         },
         messages: {
+          where: !isHrOrAdmin ? { isInternal: false } : undefined,
           include: {
             sender: {
               select: {
@@ -113,6 +126,7 @@ export class HelpdeskService {
             },
           },
           orderBy: { createdAt: 'asc' },
+          take: 200,
         },
       },
     });
@@ -121,15 +135,9 @@ export class HelpdeskService {
       throw new NotFoundException('Ticket not found');
     }
 
-    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
     if (!isSuperAdmin && ticket.companyId !== user.companyId) {
       throw new ForbiddenException('You do not have access to another company ticket');
     }
-
-    const isHrOrAdmin =
-      isSuperAdmin ||
-      user.roles.includes('HR_ADMIN') ||
-      user.roles.includes('HR_MANAGER');
 
     if (!isHrOrAdmin && ticket.employeeId !== user.employeeId) {
       throw new ForbiddenException('You do not have access to this ticket');
@@ -173,7 +181,8 @@ export class HelpdeskService {
       throw new NotFoundException('Ticket not found');
     }
 
-    if (!user.isSuperAdmin && user.companyId !== ticket.companyId) {
+    const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
+    if (!isSuperAdmin && user.companyId !== ticket.companyId) {
       throw new ForbiddenException('Cannot modify ticket from another company');
     }
 

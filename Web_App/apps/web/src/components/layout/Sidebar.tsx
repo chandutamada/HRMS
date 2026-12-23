@@ -47,18 +47,30 @@ const adminNav = [
 
 export default function Sidebar() {
   const pathname = usePathname();
-  const { activeCompany } = useAuth();
+  const { activeCompany, user } = useAuth();
 
   const isCutmap = activeCompany?.code?.toUpperCase() === 'CUTMAP';
+  const isHr = Boolean(
+    user?.isSuperAdmin ||
+      user?.roles?.some((r: string) => ['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER'].includes(r)),
+  );
 
-  // For CUTMAP (Centurion University Admission Staff), remove Notifications & Feed, Leave Management, Payroll Management, IT Helpdesk
-  const filteredMainNav = isCutmap
-    ? mainNav.filter((item) => !['Notifications & Feed', 'Leave Management', 'Payroll Management'].includes(item.name))
-    : mainNav;
+  // For non-HR users hide HR-only management/admin pages; for CUTMAP also hide disabled modules
+  const filteredMainNav = mainNav.filter((item) => {
+    if (!isHr && item.name === 'Employees') return false;
+    if (isCutmap && ['Notifications & Feed', 'Leave Management', 'Payroll Management'].includes(item.name)) {
+      return false;
+    }
+    return true;
+  });
 
-  const filteredAdminNav = isCutmap
-    ? adminNav.filter((item) => item.name !== 'IT Helpdesk')
-    : adminNav;
+  const filteredReportNav = isHr ? reportNav : [];
+
+  const filteredAdminNav = adminNav.filter((item) => {
+    if (!isHr && ['Offices & Geofences', 'Audit Logs'].includes(item.name)) return false;
+    if (isCutmap && item.name === 'IT Helpdesk') return false;
+    return true;
+  });
 
   const renderLink = (item: { name: string; href: string; icon: any }) => {
     const isActive = pathname === item.href || (item.href !== '/dashboard' && pathname.startsWith(`${item.href}`));
@@ -105,14 +117,16 @@ export default function Sidebar() {
         </div>
 
         {/* Attendance Reports Section */}
-        <div className="space-y-1 pt-2">
-          <span className="px-3.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            Attendance Reports
-          </span>
-          <div className="space-y-1 mt-1">
-            {reportNav.map(renderLink)}
+        {filteredReportNav.length > 0 && (
+          <div className="space-y-1 pt-2">
+            <span className="px-3.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              Attendance Reports
+            </span>
+            <div className="space-y-1 mt-1">
+              {filteredReportNav.map(renderLink)}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Administration Section */}
         <div className="space-y-1 pt-2">

@@ -40,7 +40,7 @@ export interface PayslipPdfData {
 
 function numberToWordsIndian(num: number): string {
   const rounded = Math.round(num);
-  if (rounded === 0) return 'Zero';
+  if (!Number.isFinite(rounded) || rounded <= 0) return 'Zero';
 
   const a = [
     '', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten',
@@ -280,20 +280,20 @@ export function generatePayslipPdfBuffer(data: PayslipPdfData): Promise<Buffer> 
 
     if (earnings.length === 0) {
       earnings = [
-        { name: 'Basic Salary', amount: data.basicSalary || 11250 },
-        { name: 'Dearness Allowance (DA)', amount: data.da || 3750 },
-        { name: 'House Rent Allowance (HRA)', amount: data.hra || 5625 },
-        { name: 'Medical Allowance', amount: data.medicalAllowance || 1250 },
-        { name: 'Other Allowances', amount: data.otherAllowances || 3125 },
+        { name: 'Basic Salary', amount: data.basicSalary ?? 0 },
+        { name: 'Dearness Allowance (DA)', amount: data.da ?? 0 },
+        { name: 'House Rent Allowance (HRA)', amount: data.hra ?? 0 },
+        { name: 'Medical Allowance', amount: data.medicalAllowance ?? 0 },
+        { name: 'Other Allowances', amount: data.otherAllowances ?? 0 },
       ];
     }
 
     if (deductions.length === 0) {
       deductions = [
-        { name: 'Provident Fund', amount: data.epfEmployee || 1800 },
+        { name: 'Provident Fund', amount: data.epfEmployee ?? 0 },
         { name: 'ESIC', amount: 0 },
-        { name: 'Professional Tax', amount: data.professionalTax || 200 },
-        { name: 'Other Deductions (TDS)', amount: data.tds || 0 },
+        { name: 'Professional Tax', amount: data.professionalTax ?? 0 },
+        { name: 'Other Deductions (TDS)', amount: data.tds ?? 0 },
         { name: 'Other / LOP Deductions', amount: 0 },
       ];
     }

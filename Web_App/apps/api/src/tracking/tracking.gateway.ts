@@ -116,10 +116,11 @@ export class TrackingGateway
 
       const userId: string = payload.sub || payload.userId || payload.id;
 
-      // Look up the user role
+      // Look up the user role, company, employment status & password reset state
       const user = await this.prisma.user.findUnique({
         where: { id: userId },
         include: {
+          company: { select: { status: true } },
           roles: { select: { role: { select: { name: true } } } },
           employee: {
             select: {
@@ -127,6 +128,7 @@ export class TrackingGateway
               firstName: true,
               lastName: true,
               employeeCode: true,
+              employmentStatus: true,
             },
           },
         },
@@ -136,6 +138,62 @@ export class TrackingGateway
         client.emit('auth_error', { message: 'User not found or inactive' });
         client.disconnect(true);
         return;
+      }
+
+      if (
+        user.employee?.employmentStatus &&
+        ['TERMINATED', 'RESIGNED'].includes(String(user.employee.employmentStatus))
+      ) {
+        client.emit('auth_error', { message: 'Employee access has been terminated' });
+        client.disconnect(true);
+        return;
+      }
+
+      if (!user.isSuperAdmin && user.company && user.company.status !== 'ACTIVE') {
+        client.emit('auth_error', { message: 'Company account is suspended or inactive' });
+        client.disconnect(true);
+        return;
+      }
+
+      const tokenIssuedMs =
+        typeof payload.authTime === 'number'
+          ? payload.authTime
+          : typeof payload.iat === 'number'
+            ? payload.iat * 1000
+            : null;
+      if (tokenIssuedMs !== null) {
+        if (user.passwordChangedAt) {
+          const changedMs =
+            typeof payload.authTime === 'number'
+              ? user.passwordChangedAt.getTime()
+              : Math.floor(user.passwordChangedAt.getTime() / 1000) * 1000;
+          if (tokenIssuedMs < changedMs) {
+            client.emit('auth_error', { message: 'Password has been changed. Please log in again.' });
+            client.disconnect(true);
+            return;
+          }
+        } else {
+          const lastReset = await this.prisma.auditLog?.findFirst?.({
+            where: {
+              entityName: 'User',
+              entityId: user.id,
+              action: 'EMPLOYEE_PASSWORD_RESET',
+            },
+            orderBy: { createdAt: 'desc' },
+            select: { createdAt: true },
+          });
+          if (lastReset?.createdAt) {
+            const resetMs =
+              typeof payload.authTime === 'number'
+                ? lastReset.createdAt.getTime()
+                : Math.floor(lastReset.createdAt.getTime() / 1000) * 1000;
+            if (tokenIssuedMs < resetMs) {
+              client.emit('auth_error', { message: 'Password was reset. Please log in again.' });
+              client.disconnect(true);
+              return;
+            }
+          }
+        }
       }
 
       const roleNames = user.roles.map((r) => r.role.name);
@@ -209,12 +267,13 @@ export class TrackingGateway
       this.connectedClients.delete(client.id);
 
       if (info.role === 'EMPLOYEE' && info.employeeId) {
-        // Notify HR that employee went offline
-        this.server.to(`hr:${info.companyId}`).emit('employee_offline', {
-          employeeId: info.employeeId,
-          userId: info.userId,
-          timestamp: new Date().toISOString(),
-        });
+        if (info.companyId) {
+          this.server.to(`hr:${info.companyId}`).to('hr:super_admin').emit('employee_offline', {
+            employeeId: info.employeeId,
+            userId: info.userId,
+            timestamp: new Date().toISOString(),
+          });
+        }
 
         this._broadcastStats(info.companyId || '');
       }
@@ -249,18 +308,43 @@ export class TrackingGateway
     @MessageBody() data: any,
   ) {
     const info = this.connectedClients.get(client.id);
-    if (!info || info.role !== 'EMPLOYEE') return;
+    if (!info || info.role !== 'EMPLOYEE' || !data || typeof data !== 'object') return;
 
     try {
+      const latitude = Number(data.latitude ?? data.lat);
+      const longitude = Number(data.longitude ?? data.lng);
+      if (
+        !Number.isFinite(latitude) ||
+        !Number.isFinite(longitude) ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180
+      ) {
+        client.emit('location_ack', { success: false, error: 'Invalid GPS coordinates' });
+        return;
+      }
+
+      const rawAcc = data.accuracy != null ? Number(data.accuracy) : undefined;
+      const rawAlt = data.altitude != null ? Number(data.altitude) : undefined;
+      const rawSpd = data.speed != null ? Number(data.speed) : undefined;
+      const rawHead = data.heading != null ? Number(data.heading) : undefined;
+      const rawBat =
+        data.batteryLevel != null
+          ? Number(data.batteryLevel)
+          : data.battery != null
+            ? Number(data.battery)
+            : undefined;
+
       const dto = {
-        latitude: Number(data.latitude ?? data.lat),
-        longitude: Number(data.longitude ?? data.lng),
-        accuracy: data.accuracy != null ? Number(data.accuracy) : undefined,
-        altitude: data.altitude != null ? Number(data.altitude) : undefined,
-        speed: data.speed != null ? Number(data.speed) : undefined,
-        heading: data.heading != null ? Number(data.heading) : undefined,
-        batteryLevel: data.batteryLevel != null ? Number(data.batteryLevel) : (data.battery != null ? Number(data.battery) : undefined),
-        isMoving: data.isMoving,
+        latitude,
+        longitude,
+        accuracy: rawAcc !== undefined && Number.isFinite(rawAcc) && rawAcc >= 0 ? rawAcc : undefined,
+        altitude: rawAlt !== undefined && Number.isFinite(rawAlt) ? rawAlt : undefined,
+        speed: rawSpd !== undefined && Number.isFinite(rawSpd) && rawSpd >= 0 ? rawSpd : undefined,
+        heading: rawHead !== undefined && Number.isFinite(rawHead) ? rawHead : undefined,
+        batteryLevel: rawBat !== undefined && Number.isFinite(rawBat) ? Math.max(0, Math.min(100, rawBat)) : undefined,
+        isMoving: typeof data.isMoving === 'boolean' ? data.isMoving : undefined,
       };
 
       // Run geofence + DB upsert via existing TrackingService
@@ -272,6 +356,14 @@ export class TrackingGateway
         roles: [],
         isSuperAdmin: false,
       } as any);
+
+      if ((result as any)?.trackingActive === false) {
+        client.emit('location_ack', {
+          success: true,
+          trackingActive: false,
+        });
+        return;
+      }
 
       const locationPayload = {
         employeeId: info.employeeId,
@@ -310,12 +402,13 @@ export class TrackingGateway
 
       // If breach detected during working hours outside lunch break, fire dedicated event
       if (
+        info.companyId &&
         result.meta?.isWithinOfficeHours &&
         !result.meta?.isLunchBreak &&
         !result.meta?.isWithinGeofence &&
         (result.meta?.distanceToOfficeMeters ?? 0) > 50
       ) {
-        this.server.to(`hr:${info.companyId}`).emit('geofence_breach', {
+        this.server.to(`hr:${info.companyId}`).to('hr:super_admin').emit('geofence_breach', {
           employeeId: info.employeeId,
           userId: info.userId,
           distanceMeters: result.meta?.distanceToOfficeMeters,
@@ -332,7 +425,7 @@ export class TrackingGateway
       });
     } catch (err) {
       this.logger.error(`location_ping error for ${client.id}: ${err.message}`);
-      client.emit('location_ack', { success: false, error: err.message });
+      client.emit('location_ack', { success: false, error: 'Failed to process location ping' });
     }
   }
 
@@ -340,18 +433,29 @@ export class TrackingGateway
    * session_start — Employee starts a field tracking session.
    */
   @SubscribeMessage('session_start')
-  handleSessionStart(
+  async handleSessionStart(
     @ConnectedSocket() client: Socket,
     @MessageBody() data: any,
   ) {
     const info = this.connectedClients.get(client.id);
-    if (!info) return;
+    if (!info || info.role !== 'EMPLOYEE' || !info.employeeId) return;
 
-    this.server.to(`hr:${info.companyId}`).emit('employee_session_started', {
-      employeeId: info.employeeId,
-      sessionId: data?.sessionId,
-      timestamp: new Date().toISOString(),
-    });
+    const sessionId = typeof data?.sessionId === 'string' ? data.sessionId.trim().slice(0, 100) : undefined;
+    if (sessionId) {
+      const existing = await this.prisma.trackingSession.findUnique({
+        where: { id: sessionId },
+        select: { userId: true },
+      });
+      if (existing && existing.userId !== info.userId) return;
+    }
+
+    if (info.companyId) {
+      this.server.to(`hr:${info.companyId}`).to('hr:super_admin').emit('employee_session_started', {
+        employeeId: info.employeeId,
+        sessionId,
+        timestamp: new Date().toISOString(),
+      });
+    }
 
     client.emit('session_start_ack', { success: true });
   }
@@ -360,19 +464,34 @@ export class TrackingGateway
    * session_end — Employee ends their session.
    */
   @SubscribeMessage('session_end')
-  handleSessionEnd(
+  async handleSessionEnd(
     @ConnectedSocket() client: Socket,
     @MessageBody() data: any,
   ) {
     const info = this.connectedClients.get(client.id);
-    if (!info) return;
+    if (!info || info.role !== 'EMPLOYEE' || !info.employeeId) return;
 
-    this.server.to(`hr:${info.companyId}`).emit('employee_session_ended', {
-      employeeId: info.employeeId,
-      sessionId: data?.sessionId,
-      distanceKm: data?.distanceKm,
-      timestamp: new Date().toISOString(),
-    });
+    const sessionId = typeof data?.sessionId === 'string' ? data.sessionId.trim().slice(0, 100) : undefined;
+    let verifiedDistanceKm: number | undefined;
+    if (sessionId) {
+      const existing = await this.prisma.trackingSession.findUnique({
+        where: { id: sessionId },
+        select: { userId: true, distanceKm: true },
+      });
+      if (existing) {
+        if (existing.userId !== info.userId) return;
+        verifiedDistanceKm = Number(existing.distanceKm);
+      }
+    }
+
+    if (info.companyId) {
+      this.server.to(`hr:${info.companyId}`).to('hr:super_admin').emit('employee_session_ended', {
+        employeeId: info.employeeId,
+        sessionId,
+        distanceKm: verifiedDistanceKm,
+        timestamp: new Date().toISOString(),
+      });
+    }
 
     client.emit('session_end_ack', { success: true });
   }

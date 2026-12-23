@@ -9,6 +9,7 @@ import {
   UseGuards,
   Optional,
   ForbiddenException,
+  BadRequestException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { TrackingService } from './tracking.service';
@@ -42,12 +43,27 @@ export class TrackingController {
     @Body() body: any,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    if (!body || typeof body !== 'object') {
+      throw new BadRequestException('Invalid location payload');
+    }
     const lat = Number(body.latitude ?? body.lat);
     const lng = Number(body.longitude ?? body.lng);
-    const speed = body.speed != null ? Number(body.speed) : 0;
-    const accuracy = body.accuracy != null ? Number(body.accuracy) : undefined;
-    const altitude = body.altitude != null ? Number(body.altitude) : undefined;
-    const battery = body.battery != null ? Number(body.battery) : (body.batteryLevel != null ? Number(body.batteryLevel) : 100);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      throw new BadRequestException('Valid latitude (-90..90) and longitude (-180..180) are required');
+    }
+    const rawSpeed = body.speed != null ? Number(body.speed) : 0;
+    const speed = Number.isFinite(rawSpeed) && rawSpeed >= 0 ? rawSpeed : 0;
+    const rawAcc = body.accuracy != null ? Number(body.accuracy) : undefined;
+    const accuracy = rawAcc !== undefined && Number.isFinite(rawAcc) && rawAcc >= 0 ? rawAcc : undefined;
+    const rawAlt = body.altitude != null ? Number(body.altitude) : undefined;
+    const altitude = rawAlt !== undefined && Number.isFinite(rawAlt) ? rawAlt : undefined;
+    const rawBattery =
+      body.battery != null
+        ? Number(body.battery)
+        : body.batteryLevel != null
+          ? Number(body.batteryLevel)
+          : 100;
+    const battery = Number.isFinite(rawBattery) ? Math.max(0, Math.min(100, rawBattery)) : 100;
     const callerEmployeeId = user.employeeId;
     if (body.employeeId && (!callerEmployeeId || body.employeeId !== callerEmployeeId)) {
       throw new ForbiddenException('Cannot broadcast telemetry for another employee');
@@ -66,6 +82,10 @@ export class TrackingController {
       user,
     );
 
+    if ((result as any)?.trackingActive === false) {
+      return result;
+    }
+
     const employeeId = callerEmployeeId || (result?.data as any)?.employeeId;
     const telemetry = {
       employeeId,
@@ -78,7 +98,7 @@ export class TrackingController {
 
     // Broadcast field-tracking event via Socket.io
     const gateway = this.trackingGateway || this.trackingService.getGateway();
-    if (gateway) {
+    if (gateway && user.companyId) {
       gateway.broadcastFieldTracking(telemetry, user.companyId);
     }
 
@@ -222,19 +242,25 @@ export class LiveLocationCompatController {
     @Body() body: any,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    if (!body || typeof body !== 'object') {
+      throw new BadRequestException('Invalid location payload');
+    }
     const lat = Number(body.latitude ?? body.lat);
     const lng = Number(body.longitude ?? body.lng);
-    const accuracy = body.accuracy ? Number(body.accuracy) : undefined;
-    const speed = body.speed ? Number(body.speed) : undefined;
-    const altitude = body.altitude ?? body.alt ? Number(body.altitude ?? body.alt) : undefined;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      throw new BadRequestException('Valid latitude (-90..90) and longitude (-180..180) are required');
+    }
+    const rawAcc = body.accuracy != null ? Number(body.accuracy) : undefined;
+    const rawSpd = body.speed != null ? Number(body.speed) : undefined;
+    const rawAlt = body.altitude ?? body.alt != null ? Number(body.altitude ?? body.alt) : undefined;
 
     return this.trackingService.updateLiveLocation(
       {
         latitude: lat,
         longitude: lng,
-        accuracy,
-        speed,
-        altitude,
+        accuracy: rawAcc !== undefined && Number.isFinite(rawAcc) && rawAcc >= 0 ? rawAcc : undefined,
+        speed: rawSpd !== undefined && Number.isFinite(rawSpd) && rawSpd >= 0 ? rawSpd : undefined,
+        altitude: rawAlt !== undefined && Number.isFinite(rawAlt) ? rawAlt : undefined,
       },
       user,
     );

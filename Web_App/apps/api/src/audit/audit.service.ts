@@ -21,8 +21,13 @@ export class AuditService {
       user.activeCompanyId ||
       (user.isSuperAdmin ? undefined : user.companyId);
 
-    const page = params.page ? Number(params.page) : 1;
-    const limit = params.limit ? Number(params.limit) : 50;
+    const parsedPage = Number(params.page);
+    const parsedLimit = Number(params.limit);
+    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.trunc(parsedPage) : 1;
+    const limit =
+      Number.isFinite(parsedLimit) && parsedLimit >= 1
+        ? Math.min(200, Math.trunc(parsedLimit))
+        : 50;
     const skip = (page - 1) * limit;
 
     const where: any = {};

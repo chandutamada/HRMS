@@ -68,14 +68,9 @@ export class TrackingTraccarController {
     const deviceId = payload.deviceId || payload.device?.uniqueId || payload.uniqueId || payload.id;
     if (!deviceId) return { status: 'ignored_no_device_id' };
 
-    // Resolve employee in database
-    const employee = await this.prisma.employee.findFirst({
-      where: {
-        OR: [
-          { employeeCode: deviceId.toString() },
-          { id: deviceId.toString() },
-        ],
-      },
+    const rawId = deviceId.toString().trim();
+    const byUuid = await this.prisma.employee.findUnique({
+      where: { id: rawId },
       select: {
         id: true,
         userId: true,
@@ -86,8 +81,28 @@ export class TrackingTraccarController {
         officeLocation: true,
       },
     });
+    let employee = byUuid;
+    if (!employee) {
+      const matchesByCode = await this.prisma.employee.findMany({
+        where: { employeeCode: rawId },
+        take: 2,
+        select: {
+          id: true,
+          userId: true,
+          firstName: true,
+          lastName: true,
+          employeeCode: true,
+          companyId: true,
+          officeLocation: true,
+        },
+      });
+      if (matchesByCode.length > 1) {
+        return { status: 'ignored_ambiguous_employee_code', deviceId: rawId };
+      }
+      employee = matchesByCode[0] || null;
+    }
 
-    if (!employee) return { status: 'employee_not_found', deviceId };
+    if (!employee) return { status: 'employee_not_found', deviceId: rawId };
 
     const lat = Number(payload.lat ?? payload.latitude);
     const lon = Number(payload.lon ?? payload.longitude);
@@ -97,7 +112,10 @@ export class TrackingTraccarController {
     const speedKmh = Number(payload.speed || 0) * 1.852; // knots to km/h
     const bearing = Number(payload.bearing || payload.course || 0);
     const battery = payload.batt ? Number(payload.batt) : null;
-    const timestampStr = payload.time ? new Date(payload.time).toISOString() : new Date().toISOString();
+    const parsedTime = payload.time ? new Date(payload.time) : new Date();
+    const timestampStr = Number.isNaN(parsedTime.getTime())
+      ? new Date().toISOString()
+      : parsedTime.toISOString();
 
     const telemetry = {
       employeeId: employee.id,
@@ -168,7 +186,10 @@ export class TrackingTraccarController {
     @Query('employeeCode') employeeCode: string,
     @Query('date') dateStr?: string, // YYYY-MM-DD
   ) {
-    const targetDate = dateStr || new Date().toISOString().split('T')[0];
+    const targetDate = dateStr ? dateStr.trim() : new Date().toISOString().split('T')[0];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+      return { success: false, waypoints: [], stops: [], error: 'Invalid date format (expected YYYY-MM-DD)' };
+    }
     const traccarHost = process.env.TRACCAR_HOST || 'http://127.0.0.1:8082';
     const traccarUser = process.env.TRACCAR_USER;
     const traccarPass = process.env.TRACCAR_PASS;
@@ -183,14 +204,17 @@ export class TrackingTraccarController {
     const fromIso = `${targetDate}T00:00:00Z`;
     const toIso = `${targetDate}T23:59:59Z`;
 
-    if (!employeeCode) {
+    if (!employeeCode?.trim()) {
       return { success: false, waypoints: [], stops: [] };
     }
+    const cleanCode = employeeCode.trim();
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
 
-    // Also look up employee and their latest attendance punch for duty status
+    // Scope lookup to caller's company first when non-Super-Admin
     const employee = await this.prisma.employee.findFirst({
       where: {
-        OR: [{ employeeCode }, { id: employeeCode }],
+        ...(!isSuperAdmin && user.companyId ? { companyId: user.companyId } : {}),
+        OR: [{ employeeCode: cleanCode }, { id: cleanCode }],
       },
       include: {
         officeLocation: true,
@@ -198,7 +222,6 @@ export class TrackingTraccarController {
       },
     });
 
-    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
     if (!isSuperAdmin) {
       if (!employee) {
         return { success: false, waypoints: [], stops: [] };
@@ -217,10 +240,11 @@ export class TrackingTraccarController {
       if (!authHeader) {
         throw new Error('Traccar credentials not configured');
       }
-      const traccarIdentifier = employee?.employeeCode || employeeCode;
+      const traccarIdentifier = employee?.employeeCode || cleanCode;
       // 1. Resolve Device in Traccar
+      const deviceParams = new URLSearchParams({ uniqueId: traccarIdentifier });
       const deviceRes = await fetch(
-        `${traccarHost}/api/devices?uniqueId=${encodeURIComponent(traccarIdentifier)}`,
+        `${traccarHost}/api/devices?${deviceParams.toString()}`,
         { headers: authHeader },
       );
 
@@ -229,15 +253,20 @@ export class TrackingTraccarController {
         const device = Array.isArray(devices) && devices.length > 0 ? devices[0] : null;
 
         if (device) {
+          const rangeParams = new URLSearchParams({
+            deviceId: String(device.id),
+            from: fromIso,
+            to: toIso,
+          }).toString();
           // 2. Query Traccar positions, stops, AND trips in parallel
           const [posRes, stopsRes, tripsRes] = await Promise.all([
-            fetch(`${traccarHost}/api/positions?deviceId=${device.id}&from=${fromIso}&to=${toIso}`, {
+            fetch(`${traccarHost}/api/positions?${rangeParams}`, {
               headers: authHeader,
             }),
-            fetch(`${traccarHost}/api/reports/stops?deviceId=${device.id}&from=${fromIso}&to=${toIso}`, {
+            fetch(`${traccarHost}/api/reports/stops?${rangeParams}`, {
               headers: authHeader,
             }),
-            fetch(`${traccarHost}/api/reports/trips?deviceId=${device.id}&from=${fromIso}&to=${toIso}`, {
+            fetch(`${traccarHost}/api/reports/trips?${rangeParams}`, {
               headers: authHeader,
             }),
           ]);
@@ -451,6 +480,7 @@ export class TrackingTraccarController {
           timestamp: { gte: startDay, lte: endDay },
         },
         orderBy: { timestamp: 'asc' },
+        take: 500,
       });
 
       const waypoints = events.map((e) => ({
@@ -539,7 +569,7 @@ export class TrackingTraccarController {
         source: 'database',
       };
     } catch (err: any) {
-      return { success: false, waypoints: [], stops: [], error: err.message };
+      return { success: false, waypoints: [], stops: [], error: 'Unable to retrieve tracking history' };
     }
   }
 }

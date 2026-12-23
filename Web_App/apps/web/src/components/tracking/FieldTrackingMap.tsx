@@ -5,6 +5,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { io, Socket } from 'socket.io-client';
 import { api } from '@/lib/api';
+import { escapeHtml } from '@/lib/sanitize';
 import {
   Navigation,
   Gauge,
@@ -222,10 +223,10 @@ export default function FieldTrackingMap({
               const sm = L.marker([stop.lat, stop.lng], { icon: stopIcon })
                 .bindPopup(`
                   <div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;padding:3px;">
-                    <div style="font-weight:bold;color:#b91c1c;margin-bottom:2px;">📍 Stop #${stop.index} (${stop.durationFormatted || 'Halt'})</div>
-                    <div style="color:#334155;margin-bottom:4px;">${stop.address}</div>
+                    <div style="font-weight:bold;color:#b91c1c;margin-bottom:2px;">📍 Stop #${escapeHtml(stop.index)} (${escapeHtml(stop.durationFormatted || 'Halt')})</div>
+                    <div style="color:#334155;margin-bottom:4px;">${escapeHtml(stop.address)}</div>
                     <div style="font-size:10px;color:#64748b;border-top:1px solid #e2e8f0;padding-top:3px;">
-                      Arrival: <b>${stop.arrivalIst}</b> • Departure: <b>${stop.departureIst}</b>
+                      Arrival: <b>${escapeHtml(stop.arrivalIst)}</b> • Departure: <b>${escapeHtml(stop.departureIst)}</b>
                     </div>
                   </div>
                 `)
@@ -278,7 +279,7 @@ export default function FieldTrackingMap({
 
     marker.bindPopup(`
       <div style="font-family: sans-serif; padding: 4px;">
-        <b style="color: #1e293b; font-size: 13px;">${initialEmployeeName}</b>
+        <b style="color: #1e293b; font-size: 13px;">${escapeHtml(initialEmployeeName)}</b>
         <div style="color: #64748b; font-size: 11px; margin-top: 2px;">Field Operations Active</div>
       </div>
     `);

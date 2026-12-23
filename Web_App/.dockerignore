@@ -1,0 +1,20 @@
+# Exclude environment secrets, build caches, uploads, and local dumps from Docker build contexts
+.env
+.env.*
+**/.env
+**/.env.*
+node_modules
+**/node_modules
+.next
+**/.next
+dist
+**/dist
+uploads
+**/uploads
+*.sql
+*.zip
+*.apk
+*.log
+.git
+.vscode
+.idea

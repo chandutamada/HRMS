@@ -8,6 +8,7 @@ import {
   Param,
   Body,
   Query,
+  ParseBoolPipe,
   UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
@@ -29,7 +30,7 @@ export class NotificationsController {
   @ApiOperation({ summary: 'Fetch user notifications with unread count' })
   findAll(
     @CurrentUser() user: AuthenticatedUser,
-    @Query('unreadOnly') unreadOnly?: boolean,
+    @Query('unreadOnly', new ParseBoolPipe({ optional: true })) unreadOnly?: boolean,
   ) {
     return this.notificationsService.findAll(user, unreadOnly);
   }

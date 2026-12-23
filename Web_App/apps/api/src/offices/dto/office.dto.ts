@@ -85,11 +85,15 @@ export class UpdateOfficeGeofenceDto {
   @ApiProperty({ required: false, example: 13.0498300 })
   @IsOptional()
   @IsNumber()
+  @Min(-90)
+  @Max(90)
   latitude?: number;
 
   @ApiProperty({ required: false, example: 77.6202400 })
   @IsOptional()
   @IsNumber()
+  @Min(-180)
+  @Max(180)
   longitude?: number;
 
   @ApiProperty({ example: 75, description: 'Updated radius in meters' })

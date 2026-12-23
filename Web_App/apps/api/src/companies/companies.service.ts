@@ -105,9 +105,13 @@ export class CompaniesService {
   }
 
   async update(id: string, dto: UpdateCompanyDto, user: AuthenticatedUser) {
-    if (!user.isSuperAdmin && !user.roles?.includes('SUPER_ADMIN')) {
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    if (!isSuperAdmin) {
       if (user.companyId !== id || !user.roles?.includes('HR_ADMIN')) {
         throw new ForbiddenException('You do not have permission to modify this company');
+      }
+      if (dto.status !== undefined) {
+        throw new ForbiddenException('Only a Super Admin can change organization status');
       }
     }
 

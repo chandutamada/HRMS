@@ -172,6 +172,13 @@ export class LeaveService {
       where: { id: dto.leaveTypeId },
     });
     if (!leaveType) throw new NotFoundException('Leave type not found');
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    if (!isSuperAdmin && leaveType.companyId && user.companyId && leaveType.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot access leave type from another company');
+    }
+    if (leaveType.isActive === false) {
+      throw new BadRequestException('Selected leave type is inactive');
+    }
 
     const { start, end } = this.parseAndValidateLeaveDates(dto.startDate, dto.endDate);
 
@@ -219,6 +226,12 @@ export class LeaveService {
 
     if (!employee) throw new BadRequestException('Employee profile not found');
     if (!leaveType) throw new NotFoundException('Leave type not found');
+    if (leaveType.companyId && employee.companyId && leaveType.companyId !== employee.companyId) {
+      throw new ForbiddenException('Cannot apply for a leave type from another company');
+    }
+    if (leaveType.isActive === false) {
+      throw new BadRequestException('Selected leave type is inactive');
+    }
 
     const { start, end } = this.parseAndValidateLeaveDates(dto.startDate, dto.endDate);
 

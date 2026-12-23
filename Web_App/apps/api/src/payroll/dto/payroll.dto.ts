@@ -7,6 +7,8 @@ import {
   IsBoolean,
   IsArray,
   ValidateNested,
+  ArrayMaxSize,
+  IsInt,
   Min,
   Max,
 } from 'class-validator';
@@ -338,6 +340,7 @@ export class BulkUploadPayrollDto {
 
   @ApiProperty({ type: [BulkUploadPayrollRowDto] })
   @IsArray()
+  @ArrayMaxSize(1000)
   @ValidateNested({ each: true })
   @Type(() => BulkUploadPayrollRowDto)
   records: BulkUploadPayrollRowDto[];
@@ -346,12 +349,14 @@ export class BulkUploadPayrollDto {
 export class FinalizeAllPayrollDto {
   @ApiProperty({ example: 2026 })
   @IsNotEmpty()
-  @IsNumber()
+  @IsInt()
+  @Min(2000)
+  @Max(2100)
   year: number;
 
   @ApiProperty({ example: 10, description: 'Month (1-12)' })
   @IsNotEmpty()
-  @IsNumber()
+  @IsInt()
   @Min(1)
   @Max(12)
   month: number;

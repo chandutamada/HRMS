@@ -7,6 +7,8 @@ import {
   IsEnum,
   IsBoolean,
   IsArray,
+  ArrayMaxSize,
+  MaxLength,
   ValidateNested,
   Min,
   Max,
@@ -64,11 +66,15 @@ export class RoutePointDto {
   @ApiProperty({ example: 12.9716 })
   @IsNotEmpty()
   @IsNumber()
+  @Min(-90)
+  @Max(90)
   lat: number;
 
   @ApiProperty({ example: 77.5946 })
   @IsNotEmpty()
   @IsNumber()
+  @Min(-180)
+  @Max(180)
   lng: number;
 
   @ApiProperty({ required: false, example: 920.0 })
@@ -79,11 +85,13 @@ export class RoutePointDto {
   @ApiProperty({ required: false, example: 12.5 })
   @IsOptional()
   @IsNumber()
+  @Min(0)
   speed?: number;
 
   @ApiProperty({ required: false, example: 4.0 })
   @IsOptional()
   @IsNumber()
+  @Min(0)
   accuracy?: number;
 
   @ApiProperty({ example: 1729350000000, description: 'Epoch millisecond timestamp or ISO date' })
@@ -95,11 +103,15 @@ export class CheckpointDto {
   @ApiProperty({ example: 12.9720 })
   @IsNotEmpty()
   @IsNumber()
+  @Min(-90)
+  @Max(90)
   lat: number;
 
   @ApiProperty({ example: 77.5950 })
   @IsNotEmpty()
   @IsNumber()
+  @Min(-180)
+  @Max(180)
   lng: number;
 
   @ApiProperty({ example: 1729350300000, description: 'Arrival epoch millisecond or ISO date' })
@@ -118,6 +130,7 @@ export class CheckpointDto {
   @ApiProperty({ required: false, example: 'Client Site Inspection Point' })
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   notes?: string;
 }
 
@@ -125,6 +138,7 @@ export class SessionSyncRequestDto {
   @ApiProperty({ example: 'session-uuid-1234', description: 'Unique session identifier' })
   @IsNotEmpty()
   @IsString()
+  @MaxLength(100)
   id: string;
 
   @ApiProperty({ example: 1729350000000, description: 'Session start epoch millisecond or ISO date' })
@@ -138,26 +152,32 @@ export class SessionSyncRequestDto {
   @ApiProperty({ required: false, example: 4.82, description: 'Total distance in kilometers' })
   @IsOptional()
   @IsNumber()
+  @Min(0)
+  @Max(5000)
   distanceKm?: number;
 
   @ApiProperty({ required: false, example: 'Electronic City Phase 1' })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   areaName?: string;
 
   @ApiProperty({ required: false, example: 'Karnataka' })
   @IsOptional()
   @IsString()
+  @MaxLength(100)
   state?: string;
 
   @ApiProperty({ type: [RoutePointDto], description: 'Recorded GPS route points' })
   @IsArray()
+  @ArrayMaxSize(5000)
   @ValidateNested({ each: true })
   @Type(() => RoutePointDto)
   routePoints: RoutePointDto[];
 
   @ApiProperty({ type: [CheckpointDto], description: 'Detected stationary checkpoints/stops' })
   @IsArray()
+  @ArrayMaxSize(500)
   @ValidateNested({ each: true })
   @Type(() => CheckpointDto)
   checkpoints: CheckpointDto[];

@@ -82,10 +82,17 @@ export default function EmployeesPage() {
     password: string;
   } | null>(null);
 
-  const generatePassword = (seed?: string) => {
-    const cleanSeed = (seed || 'Emp').replace(/[^a-zA-Z0-9]/g, '').slice(0, 5) || 'Emp';
-    const randDigits = Math.floor(1000 + Math.random() * 9000);
-    return `${cleanSeed}@${randDigits}`;
+  const generatePassword = (_seed?: string) => {
+    const charset = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*';
+    const bytes = new Uint32Array(14);
+    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = Math.floor(Math.random() * 0xffffffff);
+      }
+    }
+    return Array.from(bytes, (b) => charset[b % charset.length]).join('');
   };
 
   // Edit Employee Form State

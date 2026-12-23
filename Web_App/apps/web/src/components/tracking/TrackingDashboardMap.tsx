@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import L from 'leaflet';
 import { reverseGeocode } from '@/lib/geocoding';
+import { escapeHtml } from '@/lib/sanitize';
 import {
   MapPin,
   Navigation,
@@ -259,7 +260,7 @@ export default function TrackingDashboardMap({
       dashArray: '4, 4',
     });
 
-    circle.bindTooltip(`<b>${officeName}</b><br/>${officeRadius}m Attendance Geofence`, {
+    circle.bindTooltip(`<b>${escapeHtml(officeName)}</b><br/>${escapeHtml(officeRadius)}m Attendance Geofence`, {
       permanent: false,
       direction: 'top',
     });
@@ -287,9 +288,9 @@ export default function TrackingDashboardMap({
     const officeMarker = L.marker([officeLat, officeLng], { icon: officeIcon });
     officeMarker.bindPopup(`
       <div style="font-family: system-ui, sans-serif; min-width: 200px;">
-        <h4 style="margin: 0 0 4px 0; font-size: 14px; font-weight: bold; color: #047857;">🏢 ${officeName}</h4>
-        <div style="font-size: 12px; color: #475569;">Radius: <b>${officeRadius} metres</b></div>
-        <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Lat: ${officeLat}, Lng: ${officeLng}</div>
+        <h4 style="margin: 0 0 4px 0; font-size: 14px; font-weight: bold; color: #047857;">🏢 ${escapeHtml(officeName)}</h4>
+        <div style="font-size: 12px; color: #475569;">Radius: <b>${escapeHtml(officeRadius)} metres</b></div>
+        <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Lat: ${escapeHtml(officeLat)}, Lng: ${escapeHtml(officeLng)}</div>
       </div>
     `);
 
@@ -397,19 +398,19 @@ export default function TrackingDashboardMap({
       <div style="font-family: system-ui, sans-serif; min-width: 230px; padding: 4px;">
         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
           <div style="width: 34px; height: 34px; border-radius: 50%; background: #6366f1; color: white; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 14px;">
-            ${initial}
+            ${escapeHtml(initial)}
           </div>
           <div>
-            <div style="font-weight: bold; font-size: 13px; color: #0f172a;">${emp.fullName}</div>
-            <div style="font-size: 11px; color: #64748b;">${emp.employeeCode} • ${emp.designation}</div>
+            <div style="font-weight: bold; font-size: 13px; color: #0f172a;">${escapeHtml(emp.fullName)}</div>
+            <div style="font-size: 11px; color: #64748b;">${escapeHtml(emp.employeeCode)} • ${escapeHtml(emp.designation)}</div>
           </div>
         </div>
         <div style="background: #f8fafc; border-radius: 8px; padding: 8px; margin-bottom: 8px; border: 1px solid #e2e8f0; font-size: 11px;">
           <div style="font-weight: 600; color: #334155; margin-bottom: 2px;">📍 Current Street Address:</div>
-          <div style="color: #0f172a; line-height: 1.4;">${currentAddress}</div>
+          <div style="color: #0f172a; line-height: 1.4;">${escapeHtml(currentAddress)}</div>
         </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 11px; color: #475569;">
-          <div>Duty: <b style="color: ${isOnSite ? '#059669' : '#6366f1'};">${emp.workLocationType}</b></div>
+          <div>Duty: <b style="color: ${isOnSite ? '#059669' : '#6366f1'};">${escapeHtml(emp.workLocationType)}</b></div>
           <div>Geofence: <b style="color: ${isWithinGeofence ? '#059669' : '#d97706'};">${isWithinGeofence ? 'Verified Inside' : 'Outside Perimeter'}</b></div>
           <div>Speed: <b>${(speed * 3.6).toFixed(1)} km/h</b></div>
           <div>Battery: <b>${batteryLevel != null ? `${batteryLevel}%` : 'N/A'}</b></div>
@@ -709,12 +710,12 @@ export default function TrackingDashboardMap({
         marker
           .bindPopup(`
             <div style="font-family: system-ui, sans-serif; min-width: 220px;">
-              <div style="font-weight: bold; color: #b45309; font-size: 13px; margin-bottom: 4px;">📍 Stop ${stopNumber}</div>
-              <div style="font-size: 12px; color: #0f172a; margin-bottom: 6px; line-height: 1.4;">${addr}</div>
+              <div style="font-weight: bold; color: #b45309; font-size: 13px; margin-bottom: 4px;">📍 Stop ${escapeHtml(stopNumber)}</div>
+              <div style="font-size: 12px; color: #0f172a; margin-bottom: 6px; line-height: 1.4;">${escapeHtml(addr)}</div>
               <div style="font-size: 11px; color: #64748b;">
-                Stay: <b>${arrived}</b> – <b>${departed}</b>
+                Stay: <b>${escapeHtml(arrived)}</b> – <b>${escapeHtml(departed)}</b>
               </div>
-              ${cp.notes ? `<div style="font-size: 11px; color: #475569; margin-top: 4px; font-style: italic;">"${cp.notes}"</div>` : ''}
+              ${cp.notes ? `<div style="font-size: 11px; color: #475569; margin-top: 4px; font-style: italic;">"${escapeHtml(cp.notes)}"</div>` : ''}
             </div>
           `)
           .openPopup();

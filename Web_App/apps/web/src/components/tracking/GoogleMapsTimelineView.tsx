@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import L from 'leaflet';
 import { api } from '@/lib/api';
 import { reverseGeocode } from '@/lib/geocoding';
+import { escapeHtml } from '@/lib/sanitize';
 import { StompClient } from '@/lib/stomp';
 import { fetchRoadGeometry } from './FieldTrackingMap';
 import {
@@ -234,19 +235,29 @@ export default function GoogleMapsTimelineView({
       else setIsRefreshing(true);
 
       try {
-        // Try NestJS API first, fallback to Spring Boot microservice if standalone
-        let data: TimelineResponse;
+        let data: TimelineResponse = {
+          employee: { id: empId, fullName: '', employeeCode: '', workLocationType: 'OFF_SITE' },
+          date,
+          stops: [],
+          transits: [],
+          routePolyline: [],
+          tripSummary: {
+            totalPlaces: 0,
+            totalDistanceKm: 0,
+            totalDurationText: '0 mins',
+            startTime: null,
+            endTime: null,
+            hasTravelData: false,
+          },
+          liveLocation: null,
+        } as any;
         try {
           data = await api.get<TimelineResponse>('/tracking/timeline', {
             employeeId: empId,
             date,
           });
         } catch {
-          // Fallback to Spring Boot port 8080 endpoint
-          const res = await fetch(`http://localhost:8080/api/timeline?userId=${encodeURIComponent(empId)}&date=${encodeURIComponent(date)}`, {
-            credentials: 'include',
-          });
-          data = await res.json();
+          // Primary /tracking/timeline returned empty/error; fall through to /tracking/history
         }
 
         // Secondary fallback to Traccar / Attendance history proxy if no session points exist
@@ -353,12 +364,10 @@ export default function GoogleMapsTimelineView({
     }
   }, [selectedEmpId, selectedDate, fetchTimeline]);
 
-  // C. Live Tracking via STOMP: Subscribe to /topic/employee/{userId}
+  // C. Live Tracking via STOMP (only connect when explicitly configured via NEXT_PUBLIC_TRACKING_WS_URL)
   useEffect(() => {
-    if (!selectedEmpId) return;
-
-    // Connect to Spring Boot WebSocket STOMP broker
-    const wsUrl = process.env.NEXT_PUBLIC_TRACKING_WS_URL || 'ws://localhost:8080/ws-tracking';
+    const wsUrl = process.env.NEXT_PUBLIC_TRACKING_WS_URL;
+    if (!selectedEmpId || !wsUrl) return;
     const client = new StompClient(
       wsUrl,
       () => {
@@ -636,13 +645,13 @@ export default function GoogleMapsTimelineView({
         const tooltipHtml = `
           <div style="font-family: ui-sans-serif, system-ui; padding: 4px 6px; font-size: 11px; line-height: 1.4;">
             <div style="font-weight: 800; color: #0f172a; margin-bottom: 2px;">
-              Stop #${stop.index}: ${stop.name}
+              Stop #${escapeHtml(stop.index)}: ${escapeHtml(stop.name)}
             </div>
             <div style="color: #0288d1; font-weight: 700; margin-bottom: 2px;">
-              🕒 ${stop.timeRange} (${stop.durationText})
+              🕒 ${escapeHtml(stop.timeRange)} (${escapeHtml(stop.durationText)})
             </div>
             <div style="color: #64748b; font-size: 10px; max-width: 220px;">
-              📍 ${stop.address}
+              📍 ${escapeHtml(stop.address)}
             </div>
           </div>
         `;
@@ -706,13 +715,13 @@ export default function GoogleMapsTimelineView({
       liveMarker.bindPopup(`
         <div style="font-family: ui-sans-serif, system-ui; font-size: 12px; padding: 2px;">
           <div style="font-weight: 800; color: #0f172a; margin-bottom: 2px;">
-            ${timelineData.employee.fullName} (Live Pin)
+            ${escapeHtml(timelineData.employee.fullName)} (Live Pin)
           </div>
           <div style="color: #64748b; font-size: 11px; margin-bottom: 4px;">
-            ${liveStreetAddress}
+            ${escapeHtml(liveStreetAddress)}
           </div>
           <div style="background: #f8fafc; border-radius: 6px; padding: 4px 6px; font-size: 10px; color: #334155; font-family: monospace;">
-            Speed: ${liveLocation.speed ? `${(liveLocation.speed * 3.6).toFixed(1)} km/h` : '0 km/h'} • Accuracy: ${liveLocation.accuracy || 5}m
+            Speed: ${liveLocation.speed ? `${(liveLocation.speed * 3.6).toFixed(1)} km/h` : '0 km/h'} • Accuracy: ${escapeHtml(liveLocation.accuracy || 5)}m
           </div>
         </div>
       `);

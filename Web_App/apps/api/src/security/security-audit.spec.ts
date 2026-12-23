@@ -28,8 +28,9 @@ import { EmployeesService } from '../employees/employees.service';
 import { BulkCreateEmployeesDto } from '../employees/dto/employee.dto';
 import { CreateSalaryStructureDto, OverridePayrollItemDto } from '../payroll/dto/payroll.dto';
 import { HelpdeskService } from '../helpdesk/helpdesk.service';
+import { CompaniesService } from '../companies/companies.service';
 import { LeaveService } from '../leave/leave.service';
-import { ApplyLeaveDto } from '../leave/dto/leave.dto';
+import { ApplyLeaveDto, ReviewLeaveDto } from '../leave/dto/leave.dto';
 import { PayrollService } from '../payroll/payroll.service';
 import { parseDateOnlyUtc } from '../common/utils/date.util';
 import { ReportsService } from '../reports/reports.service';
@@ -331,7 +332,11 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
 
     const prismaNotif: any = {
       user: { findMany: jest.fn().mockResolvedValue([{ id: 'u-b' }]) },
-      notification: { create: jest.fn().mockResolvedValue({ id: 'n1' }) },
+      notification: {
+        create: jest.fn().mockResolvedValue({ id: 'n1' }),
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'n1' }),
+      },
     };
     prismaNotif.$transaction = jest.fn(async (ops: any[]) => Promise.all(ops));
     const notifications = new NotificationsService(prismaNotif);
@@ -2541,5 +2546,242 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
       where: { id: 'off-1' },
       data: { isActive: false },
     });
+  });
+
+  // #15 Privilege escalation via employee update/email + getProfile scrubbing + tenant isolation in leave/notifications/helpdesk/companies
+  it('#15 blocks HR_MANAGER from modifying higher-ranked employee email/profile, strips passwordHash/faceDescriptor, enforces tenant isolation & review checks', async () => {
+    const hrManager: any = { id: 'hr-m', email: 'hrm@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+
+    // 1) HR_MANAGER cannot update an HR_ADMIN's email or fields (privilege escalation blocked)
+    const privPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-admin',
+          userId: 'u-admin',
+          companyId: 'comp-1',
+          employeeCode: 'ADM1',
+          email: 'admin@co.com',
+          employmentStatus: 'FULL_TIME',
+          user: { id: 'u-admin', isSuperAdmin: false, roles: [{ role: { name: 'HR_ADMIN' } }] },
+        }),
+        update: jest.fn(),
+      },
+    };
+    await expect(
+      new EmployeesService(privPrisma).update('emp-admin', { email: 'attacker@gmail.com' } as any, hrManager),
+    ).rejects.toThrow(ForbiddenException);
+    expect(privPrisma.employee.update).not.toHaveBeenCalled();
+
+    // 2) AuthService.getProfile omits passwordHash and ReportingManager biometric/PII fields
+    const profilePrisma: any = {
+      user: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'u-1',
+          email: 'e@co.com',
+          passwordHash: '$2b$10$secretHashShouldNeverLeak',
+          employee: {
+            id: 'emp-1',
+            faceDescriptor: '[0.1,0.2]',
+            faceEnrolledAt: null,
+            reportingManager: { id: 'mgr-1', firstName: 'Mgr', lastName: 'One', employeeCode: 'M1', email: 'm@co.com' },
+          },
+          roles: [],
+        }),
+      },
+    };
+    const authSvc = new AuthService(profilePrisma, {} as any, { getOrThrow: jest.fn(), get: jest.fn() } as any);
+    const prof: any = await authSvc.getProfile({ id: 'u-1' } as any);
+    expect(prof.passwordHash).toBeUndefined();
+    expect(prof.employee.faceDescriptor).toBeUndefined();
+
+    // 3) CompaniesService.update blocks HR_ADMIN from changing company status
+    const compPrisma: any = { company: { update: jest.fn() } };
+    await expect(
+      new CompaniesService(compPrisma).update(
+        'comp-1',
+        { status: 'SUSPENDED' as any },
+        { id: 'hr-a', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] } as any,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 4) NotificationsService.getThought uses companyId: null fallback & strips updatedBy; deleteFeedItem rejects non-feed rows
+    const notifPrisma: any = {
+      applicationSetting: {
+        findFirst: jest.fn()
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({
+            key: 'thought_of_the_day',
+            companyId: null,
+            value: JSON.stringify({ thought: 'Stay focused', updatedBy: 'secret-hr@other.com' }),
+          }),
+      },
+      notification: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'n-payroll',
+          companyId: 'comp-1',
+          referenceId: 'payroll-rec-1',
+        }),
+        deleteMany: jest.fn(),
+        delete: jest.fn(),
+      },
+    };
+    const notifSvc = new NotificationsService(notifPrisma);
+    const thought = await notifSvc.getThought({ id: 'u-1', companyId: 'comp-1', roles: ['EMPLOYEE'] } as any);
+    expect(notifPrisma.applicationSetting.findFirst).toHaveBeenLastCalledWith({
+      where: { key: 'thought_of_the_day', companyId: null },
+    });
+    expect(thought.updatedBy).toBeUndefined();
+    await expect(notifSvc.deleteFeedItem('n-payroll', hrManager)).rejects.toThrow(BadRequestException);
+
+    // 5) Helpdesk findAll returns [] for employeeId=null and findOne hides isInternal messages from regular employees
+    const hdPrisma: any = {
+      helpdeskTicket: {
+        findMany: jest.fn(),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 't-1',
+          companyId: 'comp-1',
+          employeeId: 'emp-1',
+          messages: [],
+        }),
+      },
+    };
+    const hdSvc = new HelpdeskService(hdPrisma);
+    expect(await hdSvc.findAll({ id: 'u-no-emp', companyId: 'comp-1', roles: ['EMPLOYEE'] } as any)).toEqual([]);
+    await hdSvc.findOne('t-1', { id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] } as any);
+    expect(hdPrisma.helpdeskTicket.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          messages: expect.objectContaining({ where: { isInternal: false } }),
+        }),
+      }),
+    );
+
+    // 6) CircularsService.findAll scopes targetCompanies to caller company and acknowledge blocks DRAFT circulars
+    const circPrisma: any = {
+      circular: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'c-draft',
+          status: 'DRAFT',
+          targetCompanies: [{ companyId: 'comp-1' }],
+        }),
+      },
+    };
+    const circSvc = new CircularsService(circPrisma);
+    await circSvc.findAll({ id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] } as any);
+    expect(circPrisma.circular.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          targetCompanies: expect.objectContaining({ where: { companyId: 'comp-1' } }),
+        }),
+        take: 100,
+      }),
+    );
+    await expect(
+      circSvc.acknowledge('c-draft', { id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] } as any),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  // #16 Attendance accuracy>100 geofence enforcement, fail-closed history, cross-company LeaveType, and payroll finalizeAll safety
+  it('#16 enforces office geofence even when accuracyMeters > 100, blocks cross-company LeaveType, rejects CANCELLED review DTO, and prevents finalizeAll salary fabrication', async () => {
+    const hrCaller: any = { id: 'hr-1', email: 'hr@comp1.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+    const empCaller: any = { id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] };
+
+    // 1) Office employee outside geofence with accuracyMeters=150 MUST be rejected on CHECK_IN
+    const attPrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-1',
+          userId: 'u-1',
+          companyId: 'comp-1',
+          workLocationType: 'ON_SITE',
+          employmentType: 'OFFICE',
+          officeLocation: {
+            id: 'off-1',
+            name: 'HQ',
+            latitude: 17.7,
+            longitude: 83.3,
+            radiusMeters: 50,
+            isActive: true,
+          },
+          shift: null,
+        }),
+      },
+      officeLocation: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'off-1', name: 'HQ', latitude: 17.7, longitude: 83.3, radiusMeters: 50, isActive: true },
+        ]),
+      },
+    };
+    const attSvc = new AttendanceService(attPrisma);
+    await expect(
+      attSvc.recordAttendanceEvent(
+        {
+          eventType: AttendanceEventType.CHECK_IN,
+          latitude: 18.0, // > 30km away from HQ
+          longitude: 83.3,
+          accuracyMeters: 150,
+          photoUrl: '/uploads/attendance/selfie.jpg',
+        } as any,
+        empCaller,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 1b) getAttendanceHistory fails closed when non-HR caller has no employeeId
+    await expect(
+      attSvc.getAttendanceHistory({ id: 'u-no-emp', companyId: 'comp-1', roles: ['EMPLOYEE'] } as any, {}),
+    ).rejects.toThrow(BadRequestException);
+
+    // 2) Cross-company LeaveType IDOR blocked in calculateLeavePreview & applyLeave; ReviewLeaveDto rejects CANCELLED
+    const leavePrisma: any = {
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 'emp-1', companyId: 'comp-1', gender: 'MALE' }) },
+      leaveType: { findUnique: jest.fn().mockResolvedValue({ id: 'lt-other', companyId: 'comp-2', code: 'EL', name: 'Other', isActive: true, annualEntitlement: 20 }) },
+    };
+    const leaveSvc = new LeaveService(leavePrisma);
+    await expect(
+      leaveSvc.calculateLeavePreview(
+        { leaveTypeId: 'lt-other', startDate: '2027-05-01', endDate: '2027-05-02' } as any,
+        empCaller,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+    await expect(
+      leaveSvc.applyLeave(
+        { leaveTypeId: 'lt-other', startDate: '2027-05-01', endDate: '2027-05-02', reason: 'test' } as any,
+        empCaller,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    const badReviewDto = plainToInstance(ReviewLeaveDto, { status: 'CANCELLED' });
+    expect((await validate(badReviewDto)).length).toBeGreaterThan(0);
+
+    // 3) finalizeAllPayroll rejects already-FINALIZED period and does not fabricate ₹50k records for employees without SalaryStructure
+    const finAlreadyPrisma: any = {
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'pp-fin', status: 'FINALIZED' }),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(finAlreadyPrisma)),
+    };
+    await expect(
+      new PayrollService(finAlreadyPrisma).finalizeAllPayroll({ year: 2026, month: 10 } as any, hrCaller),
+    ).rejects.toThrow(ConflictException);
+
+    const finNoSalaryPrisma: any = {
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({ id: 'pp-new', status: 'FINALIZED' }),
+      },
+      employee: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'emp-nosal', userId: 'u-ns', salaryStructures: [], payrollRecords: [], attendanceRecords: [] },
+        ]),
+      },
+      payrollRecord: { create: jest.fn() },
+      notification: { create: jest.fn() },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-fin' }) },
+      $transaction: jest.fn(async (cb: any) => cb(finNoSalaryPrisma)),
+    };
+    const finRes = await new PayrollService(finNoSalaryPrisma).finalizeAllPayroll({ year: 2026, month: 11 } as any, hrCaller);
+    expect(finRes.finalizedEmployees).toBe(0);
+    expect(finNoSalaryPrisma.payrollRecord.create).not.toHaveBeenCalled();
   });
 });

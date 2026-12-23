@@ -167,7 +167,7 @@ export class PayrollService {
       const epf = Number(salaryStructure.epfEmployee);
       const pt = Number(salaryStructure.professionalTax);
       const totalDeductions = epf + pt;
-      const netSalary = grossEarnings - totalDeductions;
+      const netSalary = Math.max(0, grossEarnings - totalDeductions);
 
       // Skip overwriting already-finalized employee record
       const existingFinalized = await this.prisma.payrollRecord.findFirst({
@@ -204,7 +204,7 @@ export class PayrollService {
           totalDeductions,
           netSalary,
           status: PayrollRecordStatus.CALCULATED,
-          payslipGenerated: true,
+          payslipGenerated: false,
         },
         create: {
           payrollPeriodId: payrollPeriod.id,
@@ -226,7 +226,7 @@ export class PayrollService {
           totalDeductions,
           netSalary,
           status: PayrollRecordStatus.CALCULATED,
-          payslipGenerated: true,
+          payslipGenerated: false,
         },
       });
 
@@ -957,32 +957,33 @@ export class PayrollService {
 
     const gross = dto.basicSalary + dto.hra + dto.conveyance + dto.specialAllowance;
     const totalDed = dto.epfEmployee + dto.professionalTax;
-    const net = gross - totalDed;
+    const net = Math.max(0, gross - totalDed);
 
-    // Deactivate previous
-    await this.prisma.salaryStructure.updateMany({
-      where: { employeeId: dto.employeeId },
-      data: { isActive: false },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      await tx.salaryStructure.updateMany({
+        where: { employeeId: dto.employeeId },
+        data: { isActive: false },
+      });
 
-    return this.prisma.salaryStructure.create({
-      data: {
-        employeeId: dto.employeeId,
-        companyId: employee.companyId,
-        effectiveDate: new Date(),
-        basicSalary: dto.basicSalary,
-        hra: dto.hra,
-        conveyance: dto.conveyance,
-        specialAllowance: dto.specialAllowance,
-        grossMonthly: gross,
-        epfEmployee: dto.epfEmployee,
-        epfEmployer: dto.epfEmployee,
-        professionalTax: dto.professionalTax,
-        totalDeductions: totalDed,
-        netMonthly: net,
-        ctcAnnual: gross * 12,
-        isActive: true,
-      },
+      return tx.salaryStructure.create({
+        data: {
+          employeeId: dto.employeeId,
+          companyId: employee.companyId,
+          effectiveDate: new Date(),
+          basicSalary: dto.basicSalary,
+          hra: dto.hra,
+          conveyance: dto.conveyance,
+          specialAllowance: dto.specialAllowance,
+          grossMonthly: gross,
+          epfEmployee: dto.epfEmployee,
+          epfEmployer: dto.epfEmployee,
+          professionalTax: dto.professionalTax,
+          totalDeductions: totalDed,
+          netMonthly: net,
+          ctcAnnual: gross * 12,
+          isActive: true,
+        },
+      });
     });
   }
 
@@ -1457,6 +1458,10 @@ export class PayrollService {
   }
 
   async finalizeAllPayroll(dto: FinalizeAllPayrollDto, user: AuthenticatedUser) {
+    if (!user.isSuperAdmin && dto.companyId && dto.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot finalize payroll for another company');
+    }
+
     const targetCompanyId =
       dto.companyId ||
       user.activeCompanyId ||
@@ -1471,180 +1476,197 @@ export class PayrollService {
     const endDate = new Date(year, month, 0);
     const totalDaysInMonth = endDate.getDate();
 
-    // 1. Ensure period
-    const payrollPeriod = await this.prisma.payrollPeriod.upsert({
-      where: {
-        companyId_year_month: {
+    return this.prisma.$transaction(async (tx) => {
+      const existingPeriod = await tx.payrollPeriod.findUnique({
+        where: {
+          companyId_year_month: {
+            companyId: targetCompanyId,
+            year,
+            month,
+          },
+        },
+      });
+      if (existingPeriod?.status === PayrollStatus.FINALIZED) {
+        throw new ConflictException(`Payroll period ${month}/${year} is already FINALIZED`);
+      }
+
+      // 1. Ensure period
+      const payrollPeriod = await tx.payrollPeriod.upsert({
+        where: {
+          companyId_year_month: {
+            companyId: targetCompanyId,
+            year,
+            month,
+          },
+        },
+        update: {
+          status: PayrollStatus.FINALIZED,
+          finalizedAt: new Date(),
+          finalizedById: user.id,
+        },
+        create: {
           companyId: targetCompanyId,
           year,
           month,
-        },
-      },
-      update: {
-        status: PayrollStatus.FINALIZED,
-        finalizedAt: new Date(),
-        finalizedById: user.id,
-      },
-      create: {
-        companyId: targetCompanyId,
-        year,
-        month,
-        startDate,
-        endDate,
-        totalWorkingDays: totalDaysInMonth,
-        status: PayrollStatus.FINALIZED,
-        finalizedAt: new Date(),
-        finalizedById: user.id,
-      },
-    });
-
-    // 2. Fetch all employees in this company
-    const employees = await this.prisma.employee.findMany({
-      where: {
-        companyId: targetCompanyId,
-        employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
-      },
-      include: {
-        salaryStructures: {
-          where: { isActive: true },
-          orderBy: { effectiveDate: 'desc' },
-          take: 1,
-        },
-        payrollRecords: {
-          where: { payrollPeriodId: payrollPeriod.id },
-          take: 1,
-        },
-        attendanceRecords: {
-          where: { date: { gte: startDate, lte: endDate } },
-        },
-      },
-    });
-
-    let finalizedCount = 0;
-
-    for (const emp of employees) {
-      const existingRecord = emp.payrollRecords[0];
-
-      if (existingRecord) {
-        // Mark existing record finalized
-        await this.prisma.payrollRecord.update({
-          where: { id: existingRecord.id },
-          data: {
-            status: PayrollRecordStatus.FINALIZED,
-            payslipGenerated: true,
-            payslipGeneratedAt: new Date(),
-          },
-        });
-        finalizedCount += 1;
-      } else {
-        // Create finalized record from carried forward salary structure
-        const salary = emp.salaryStructures[0];
-        const basic = salary ? Number(salary.basicSalary) : 50000;
-        const hra = salary ? Number(salary.hra) : 20000;
-        const conveyance = salary ? Number(salary.conveyance) : 0;
-        const medical = salary ? Number(salary.medicalAllowance) : 1250;
-        const special = salary ? Number(salary.specialAllowance) : 0;
-        const other = salary ? Number(salary.otherAllowances) : 0;
-        const allowances = hra + conveyance + medical + special + other;
-        const gross = basic + allowances;
-
-        const epf = salary ? Number(salary.epfEmployee) : 6000;
-        const pt = salary ? Number(salary.professionalTax) : 200;
-        const tds = salary ? Number(salary.tdsMonthly) : 0;
-
-        const absentDays = emp.attendanceRecords.filter(
-          (a) => a.status === AttendanceStatus.ABSENT,
-        ).length;
-        const perDay = totalDaysInMonth > 0 ? gross / totalDaysInMonth : 0;
-        const lopAmount = Math.round(perDay * absentDays);
-        const totalDeductions = epf + pt + tds + lopAmount;
-        const net = Math.max(0, gross - totalDeductions);
-        const payableDays = Math.max(0, totalDaysInMonth - absentDays);
-
-        const newRecord = await this.prisma.payrollRecord.create({
-          data: {
-            payrollPeriodId: payrollPeriod.id,
-            employeeId: emp.id,
-            companyId: targetCompanyId,
-            revision: 1,
-            totalDaysInMonth,
-            payableDays,
-            presentDays: payableDays,
-            paidLeaveDays: 0,
-            lopDays: absentDays,
-            holidayDays: 0,
-            weekOffDays: 4,
-            basicEarnings: basic,
-            allowancesEarnings: allowances,
-            grossEarnings: gross,
-            statutoryDeductions: epf + pt,
-            otherDeductions: tds + lopAmount,
-            totalDeductions,
-            netSalary: net,
-            status: PayrollRecordStatus.FINALIZED,
-            payslipGenerated: true,
-            payslipGeneratedAt: new Date(),
-          },
-        });
-
-        // Add line items
-        const lineItems: Array<{
-          payrollRecordId: string;
-          type: LineItemType;
-          name: string;
-          amount: number;
-        }> = [
-          { payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Basic Salary', amount: basic },
-        ];
-        if (hra > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'House Rent Allowance (HRA)', amount: hra });
-        if (medical > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Medical Allowance', amount: medical });
-        if (conveyance > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Conveyance Allowance', amount: conveyance });
-        if (special > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Special Allowance', amount: special });
-        if (other > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Other Allowance', amount: other });
-        if (epf > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: 'Employees Provident Fund (EPF)', amount: epf });
-        if (pt > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: 'Professional Tax (PT)', amount: pt });
-        if (tds > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: 'TDS / Income Tax', amount: tds });
-        if (lopAmount > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: `Loss of Pay (LOP) - ${absentDays} Day(s)`, amount: lopAmount });
-
-        await this.prisma.payrollLineItem.createMany({ data: lineItems });
-        finalizedCount += 1;
-      }
-
-      // Notify employee
-      await this.prisma.notification.create({
-        data: {
-          userId: emp.userId,
-          companyId: targetCompanyId,
-          type: NotificationType.PAYROLL,
-          referenceId: payrollPeriod.id,
-          title: `Official Payslip Released for ${month}/${year}`,
-          message: `Your official payslip for ${month}/${year} has been finalized by HR and is available for viewing and PDF download.`,
+          startDate,
+          endDate,
+          totalWorkingDays: totalDaysInMonth,
+          status: PayrollStatus.FINALIZED,
+          finalizedAt: new Date(),
+          finalizedById: user.id,
         },
       });
-    }
 
-    // Audit Log
-    await this.prisma.auditLog.create({
-      data: {
-        companyId: targetCompanyId,
-        actorId: user.id,
-        actorEmail: user.email,
-        action: 'PAYROLL_ALL_FINALIZED',
-        entityName: 'PayrollPeriod',
-        entityId: payrollPeriod.id,
-        afterJson: JSON.stringify({ year, month, finalizedEmployees: finalizedCount }),
-        reason: 'Bulk payroll finalized and published by HR',
-      },
+      // 2. Fetch all employees in this company
+      const employees = await tx.employee.findMany({
+        where: {
+          companyId: targetCompanyId,
+          employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
+        },
+        include: {
+          salaryStructures: {
+            where: { isActive: true },
+            orderBy: { effectiveDate: 'desc' },
+            take: 1,
+          },
+          payrollRecords: {
+            where: { payrollPeriodId: payrollPeriod.id },
+            take: 1,
+          },
+          attendanceRecords: {
+            where: { date: { gte: startDate, lte: endDate } },
+          },
+        },
+      });
+
+      let finalizedCount = 0;
+
+      for (const emp of employees) {
+        const existingRecord = emp.payrollRecords[0];
+
+        if (existingRecord) {
+          if (existingRecord.status !== PayrollRecordStatus.FINALIZED) {
+            await tx.payrollRecord.update({
+              where: { id: existingRecord.id },
+              data: {
+                status: PayrollRecordStatus.FINALIZED,
+                payslipGenerated: true,
+                payslipGeneratedAt: new Date(),
+              },
+            });
+          }
+          finalizedCount += 1;
+        } else {
+          // Never fabricate default ₹50,000 salaries for employees without an active salary structure
+          const salary = emp.salaryStructures[0];
+          if (!salary) {
+            continue;
+          }
+
+          const basic = Number(salary.basicSalary);
+          const hra = Number(salary.hra);
+          const conveyance = Number(salary.conveyance);
+          const medical = Number(salary.medicalAllowance);
+          const special = Number(salary.specialAllowance);
+          const other = Number(salary.otherAllowances);
+          const allowances = hra + conveyance + medical + special + other;
+          const gross = basic + allowances;
+
+          const epf = Number(salary.epfEmployee);
+          const pt = Number(salary.professionalTax);
+          const tds = Number(salary.tdsMonthly);
+
+          const absentDays = emp.attendanceRecords.filter(
+            (a) => a.status === AttendanceStatus.ABSENT,
+          ).length;
+          const perDay = totalDaysInMonth > 0 ? gross / totalDaysInMonth : 0;
+          const lopAmount = Math.round(perDay * absentDays);
+          const totalDeductions = epf + pt + tds + lopAmount;
+          const net = Math.max(0, gross - totalDeductions);
+          const payableDays = Math.max(0, totalDaysInMonth - absentDays);
+
+          const newRecord = await tx.payrollRecord.create({
+            data: {
+              payrollPeriodId: payrollPeriod.id,
+              employeeId: emp.id,
+              companyId: targetCompanyId,
+              revision: 1,
+              totalDaysInMonth,
+              payableDays,
+              presentDays: payableDays,
+              paidLeaveDays: 0,
+              lopDays: absentDays,
+              holidayDays: 0,
+              weekOffDays: 4,
+              basicEarnings: basic,
+              allowancesEarnings: allowances,
+              grossEarnings: gross,
+              statutoryDeductions: epf + pt,
+              otherDeductions: tds + lopAmount,
+              totalDeductions,
+              netSalary: net,
+              status: PayrollRecordStatus.FINALIZED,
+              payslipGenerated: true,
+              payslipGeneratedAt: new Date(),
+            },
+          });
+
+          const lineItems: Array<{
+            payrollRecordId: string;
+            type: LineItemType;
+            name: string;
+            amount: number;
+          }> = [
+            { payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Basic Salary', amount: basic },
+          ];
+          if (hra > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'House Rent Allowance (HRA)', amount: hra });
+          if (medical > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Medical Allowance', amount: medical });
+          if (conveyance > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Conveyance Allowance', amount: conveyance });
+          if (special > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Special Allowance', amount: special });
+          if (other > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.EARNING, name: 'Other Allowance', amount: other });
+          if (epf > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: 'Employees Provident Fund (EPF)', amount: epf });
+          if (pt > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: 'Professional Tax (PT)', amount: pt });
+          if (tds > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: 'TDS / Income Tax', amount: tds });
+          if (lopAmount > 0) lineItems.push({ payrollRecordId: newRecord.id, type: LineItemType.DEDUCTION, name: `Loss of Pay (LOP) - ${absentDays} Day(s)`, amount: lopAmount });
+
+          await tx.payrollLineItem.createMany({ data: lineItems });
+          finalizedCount += 1;
+        }
+
+        await tx.notification.create({
+          data: {
+            userId: emp.userId,
+            companyId: targetCompanyId,
+            type: NotificationType.PAYROLL,
+            referenceId: payrollPeriod.id,
+            title: `Official Payslip Released for ${month}/${year}`,
+            message: `Your official payslip for ${month}/${year} has been finalized by HR and is available for viewing and PDF download.`,
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          companyId: targetCompanyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'PAYROLL_ALL_FINALIZED',
+          entityName: 'PayrollPeriod',
+          entityId: payrollPeriod.id,
+          afterJson: JSON.stringify({ year, month, finalizedEmployees: finalizedCount }),
+          reason: 'Bulk payroll finalized and published by HR',
+        },
+      });
+
+      return {
+        success: true,
+        payrollPeriodId: payrollPeriod.id,
+        year,
+        month,
+        finalizedEmployees: finalizedCount,
+        message: `Payroll finalized successfully for all ${finalizedCount} employees. Official payslips released.`,
+      };
     });
-
-    return {
-      success: true,
-      payrollPeriodId: payrollPeriod.id,
-      year,
-      month,
-      finalizedEmployees: finalizedCount,
-      message: `Payroll finalized successfully for all ${finalizedCount} employees. Official payslips released.`,
-    };
   }
 
   // ─────────────────────────────────────────────────────────

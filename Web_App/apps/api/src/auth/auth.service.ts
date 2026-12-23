@@ -253,14 +253,12 @@ export class AuthService {
 
     const targetEmail = payload.email.trim().toLowerCase();
 
-    // 2. Find user by verified email in MySQL via Prisma
+    // 2. Find user strictly by verified User.email (never via mutable Employee.email)
     const user = await this.prisma.user.findFirst({
       where: {
         OR: [
           { email: targetEmail },
           { email: targetEmail.toLowerCase() },
-          { employee: { email: targetEmail } },
-          { employee: { email: targetEmail.toLowerCase() } },
         ],
       },
       include: {
@@ -453,17 +451,9 @@ export class AuthService {
       throw new ForbiddenException('Organization account is suspended or inactive.');
     }
 
-    // Revoke current token
+    // Atomically revoke current token and mint replacement to prevent TOCTOU double-refresh
     const newRawRefreshToken = crypto.randomBytes(40).toString('hex');
     const newRefreshTokenHash = crypto.createHash('sha256').update(newRawRefreshToken).digest('hex');
-
-    await this.prisma.refreshToken.update({
-      where: { id: storedToken.id },
-      data: {
-        isRevoked: true,
-        replacedByToken: newRefreshTokenHash,
-      },
-    });
 
     const roles = storedToken.user.roles.map((r) => r.role.name.toString());
     const permissions = new Set<string>();
@@ -486,12 +476,35 @@ export class AuthService {
     const accessToken = this.jwtService.sign(payload);
     const refreshExpiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000); // 90 days
 
-    await this.prisma.refreshToken.create({
-      data: {
-        userId: storedToken.user.id,
-        tokenHash: newRefreshTokenHash,
-        expiresAt: refreshExpiresAt,
-      },
+    await this.prisma.$transaction(async (tx) => {
+      if (tx.refreshToken?.updateMany) {
+        const claimed = await tx.refreshToken.updateMany({
+          where: { id: storedToken.id, isRevoked: false },
+          data: {
+            isRevoked: true,
+            replacedByToken: newRefreshTokenHash,
+          },
+        });
+        if (claimed.count !== 1) {
+          throw new UnauthorizedException('Refresh token has already been used. Please login again.');
+        }
+      } else {
+        await tx.refreshToken.update({
+          where: { id: storedToken.id },
+          data: {
+            isRevoked: true,
+            replacedByToken: newRefreshTokenHash,
+          },
+        });
+      }
+
+      await tx.refreshToken.create({
+        data: {
+          userId: storedToken.user.id,
+          tokenHash: newRefreshTokenHash,
+          expiresAt: refreshExpiresAt,
+        },
+      });
     });
 
     return {
@@ -576,7 +589,15 @@ export class AuthService {
             designation: true,
             officeLocation: true,
             shift: true,
-            reportingManager: true,
+            reportingManager: {
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                employeeCode: true,
+                email: true,
+              },
+            },
           },
         },
         roles: {
@@ -591,18 +612,20 @@ export class AuthService {
       return profile;
     }
 
-    if (profile.employee) {
-      const { faceDescriptor: _fd, ...safeEmployee } = profile.employee as any;
+    const { passwordHash: _passwordHash, ...safeProfile } = profile as any;
+
+    if (safeProfile.employee) {
+      const { faceDescriptor: _fd, ...safeEmployee } = safeProfile.employee as any;
       return {
-        ...profile,
+        ...safeProfile,
         employee: {
           ...safeEmployee,
-          faceEnrolled: Boolean(profile.employee.faceEnrolledAt),
+          faceEnrolled: Boolean(safeProfile.employee.faceEnrolledAt),
         },
       };
     }
 
-    return profile;
+    return safeProfile;
   }
 
   private async generateTokens(payload: any) {

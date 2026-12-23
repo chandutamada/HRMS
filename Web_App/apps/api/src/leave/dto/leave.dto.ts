@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsNumber,
   Validate,
   ValidatorConstraint,
@@ -114,9 +115,10 @@ export class CalculateLeavePreviewDto {
 }
 
 export class ReviewLeaveDto {
-  @ApiProperty({ enum: LeaveStatus, example: LeaveStatus.APPROVED })
+  @ApiProperty({ enum: [LeaveStatus.APPROVED, LeaveStatus.REJECTED], example: LeaveStatus.APPROVED })
   @IsNotEmpty()
   @IsEnum(LeaveStatus)
+  @IsIn([LeaveStatus.APPROVED, LeaveStatus.REJECTED])
   status: LeaveStatus;
 
   @ApiProperty({ required: false, example: 'Approved' })

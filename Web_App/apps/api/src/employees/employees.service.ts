@@ -72,13 +72,42 @@ export class EmployeesService {
     return createdDept.id;
   }
 
+  private sanitizeEmployeeRecord<T extends Record<string, any>>(emp: T): T {
+    if (!emp || typeof emp !== 'object') return emp;
+    const { faceDescriptor: _fd, ...safeEmployee } = emp as any;
+    if (safeEmployee.reportingManager && typeof safeEmployee.reportingManager === 'object') {
+      const { faceDescriptor: _mfd, ...safeMgr } = safeEmployee.reportingManager;
+      safeEmployee.reportingManager = safeMgr;
+    }
+    return {
+      ...safeEmployee,
+      faceEnrolled: Boolean(safeEmployee.faceEnrolledAt),
+    };
+  }
+
+  private assertCanManageTargetAccount(
+    targetEmployee: { user?: { isSuperAdmin?: boolean; roles?: Array<{ role: { name: any } }> } | null },
+    caller: AuthenticatedUser,
+    actionLabel: string,
+  ) {
+    const isSuperAdmin = Boolean(caller.isSuperAdmin || caller.roles?.includes('SUPER_ADMIN'));
+    if (isSuperAdmin || !targetEmployee?.user) return;
+    const targetRoles = (targetEmployee.user.roles || []).map((r) => r.role.name.toString());
+    if (
+      getHighestRoleRank(targetRoles, Boolean(targetEmployee.user.isSuperAdmin)) >=
+      getHighestRoleRank(caller.roles, isSuperAdmin)
+    ) {
+      throw new ForbiddenException(`You cannot ${actionLabel} an account with equal or higher privileges`);
+    }
+  }
+
   private async resolveReportingManagerId(
     client: any,
     companyId: string | null | undefined,
     mgrRef?: string,
   ): Promise<string | null> {
     const ref = mgrRef?.trim();
-    if (!ref) return null;
+    if (!ref || !companyId) return null;
 
     const tokens = ref.split(/\s+/).filter(Boolean);
     const orConditions: any[] = [
@@ -97,17 +126,10 @@ export class EmployeesService {
       });
     }
 
-    if (companyId) {
-      const companyMgr = await client.employee.findFirst({
-        where: { companyId, OR: orConditions },
-      });
-      if (companyMgr) return companyMgr.id;
-    }
-
-    const globalMgr = await client.employee.findFirst({
-      where: { OR: orConditions },
+    const companyMgr = await client.employee.findFirst({
+      where: { companyId, OR: orConditions },
     });
-    return globalMgr ? globalMgr.id : null;
+    return companyMgr ? companyMgr.id : null;
   }
 
   async findAll(
@@ -125,8 +147,13 @@ export class EmployeesService {
       user.activeCompanyId ||
       (user.isSuperAdmin ? undefined : user.companyId);
 
-    const page = params.page ? Number(params.page) : 1;
-    const limit = params.limit ? Number(params.limit) : 50;
+    const parsedPage = Number(params.page);
+    const parsedLimit = Number(params.limit);
+    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.trunc(parsedPage) : 1;
+    const limit =
+      Number.isFinite(parsedLimit) && parsedLimit >= 1
+        ? Math.min(200, Math.trunc(parsedLimit))
+        : 50;
     const skip = (page - 1) * limit;
 
     const where: any = {};
@@ -236,16 +263,15 @@ export class EmployeesService {
       throw new ForbiddenException('Access denied to other company employee data');
     }
 
-    // If regular employee, only allowed to view self
-    if (
-      user.roles.includes('EMPLOYEE') &&
-      !user.roles.includes('HR_ADMIN') &&
-      !user.roles.includes('HR_MANAGER') &&
-      !user.isSuperAdmin
-    ) {
-      if (employee.userId !== user.id) {
-        throw new ForbiddenException('You are only authorized to view your own employee profile');
-      }
+    // Fail-closed: only HR/Admin/SuperAdmin may view another employee's detailed profile
+    const isHrOrAdmin = Boolean(
+      user.isSuperAdmin ||
+        user.roles.includes('SUPER_ADMIN') ||
+        user.roles.includes('HR_ADMIN') ||
+        user.roles.includes('HR_MANAGER'),
+    );
+    if (!isHrOrAdmin && employee.userId !== user.id) {
+      throw new ForbiddenException('You are only authorized to view your own employee profile');
     }
 
     const { faceDescriptor: _fd, ...safeEmployee } = employee as any;
@@ -374,6 +400,14 @@ export class EmployeesService {
       const reportingManagerId =
         dto.reportingManagerId || (await this.resolveReportingManagerId(tx, targetCompanyId, mgrRef));
 
+      await this.validateEmployeeCompanyRelations(tx, targetCompanyId, {
+        departmentId,
+        designationId,
+        officeLocationId: dto.officeLocationId || null,
+        shiftId: dto.shiftId || null,
+        reportingManagerId,
+      });
+
       const deviceIdVal = dto.deviceUserId || (dto as any).device_user_id || dto.emergencyContactRelation || null;
 
       // 4. Create Employee Profile
@@ -458,7 +492,7 @@ export class EmployeesService {
       return emp;
     });
 
-    return newEmployee;
+    return this.sanitizeEmployeeRecord(newEmployee);
   }
 
   private static readonly TERMINATED_STATUSES = new Set(['TERMINATED', 'RESIGNED']);
@@ -622,6 +656,38 @@ export class EmployeesService {
     const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
     if (!isSuperAdmin && user.companyId !== employee.companyId) {
       throw new ForbiddenException('You cannot modify employee from another company');
+    }
+
+    this.assertCanManageTargetAccount(employee as any, user, 'modify');
+
+    // Check email conflict if email is changing, and keep User.email synchronized
+    let nextSyncedEmail: string | undefined;
+    if (dto.email !== undefined) {
+      const normalizedEmail = dto.email.trim().toLowerCase();
+      if (!normalizedEmail) {
+        throw new BadRequestException('Email cannot be empty');
+      }
+      if (normalizedEmail !== employee.email?.toLowerCase()) {
+        const [existingUserByEmail, existingEmpByEmail] = await Promise.all([
+          this.prisma.user?.findFirst?.({
+            where: {
+              email: normalizedEmail,
+              ...(employee.userId ? { id: { not: employee.userId } } : {}),
+            },
+          }),
+          this.prisma.employee.findFirst?.({
+            where: {
+              email: normalizedEmail,
+              id: { not: id },
+            },
+          }),
+        ]);
+        if (existingUserByEmail || existingEmpByEmail) {
+          throw new ConflictException('This email cannot be used');
+        }
+        nextSyncedEmail = normalizedEmail;
+      }
+      dto.email = normalizedEmail;
     }
 
     // Check code conflict if code is changing
@@ -839,11 +905,19 @@ export class EmployeesService {
         );
       }
 
-      // Keep user.employeeCode in sync
-      if (dto.employeeCode && dto.employeeCode !== employee.employeeCode && employee.userId) {
+      // Keep user.employeeCode and user.email in sync
+      if (
+        employee.userId &&
+        ((dto.employeeCode && dto.employeeCode !== employee.employeeCode) || nextSyncedEmail)
+      ) {
         await tx.user.update({
           where: { id: employee.userId },
-          data: { employeeCode: dto.employeeCode },
+          data: {
+            ...(dto.employeeCode && dto.employeeCode !== employee.employeeCode
+              ? { employeeCode: dto.employeeCode }
+              : {}),
+            ...(nextSyncedEmail ? { email: nextSyncedEmail } : {}),
+          },
         });
       }
 
@@ -874,7 +948,7 @@ export class EmployeesService {
     });
 
     return {
-      ...updated,
+      ...this.sanitizeEmployeeRecord(updated),
       reclassificationPending,
     };
   }
@@ -951,7 +1025,7 @@ export class EmployeesService {
         },
       });
 
-      return updated;
+      return this.sanitizeEmployeeRecord(updated);
     });
   }
 
@@ -967,14 +1041,8 @@ export class EmployeesService {
     ) {
       employee = await this.prisma.employee.findUnique({ where: { id: targetEmployeeId } });
     } else {
-      employee = await this.prisma.employee.findFirst({
-        where: {
-          OR: [
-            { userId: user.id },
-            ...(user.employeeCode ? [{ employeeCode: user.employeeCode }] : []),
-            ...(user.email ? [{ email: user.email }] : []),
-          ],
-        },
+      employee = await this.prisma.employee.findUnique({
+        where: { userId: user.id },
       });
     }
 
@@ -1028,7 +1096,7 @@ export class EmployeesService {
     return {
       message: 'Profile picture updated successfully',
       avatarUrl: relativeUrl,
-      employee: updated,
+      employee: this.sanitizeEmployeeRecord(updated),
     };
   }
 
@@ -1216,6 +1284,7 @@ export class EmployeesService {
   ) {
     const employee = await this.prisma.employee.findUnique({
       where: { id: targetEmployeeId },
+      include: { user: { include: { roles: { include: { role: true } } } } },
     });
     if (!employee) {
       throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
@@ -1223,6 +1292,7 @@ export class EmployeesService {
     if (!user.isSuperAdmin && employee.companyId !== user.companyId) {
       throw new ForbiddenException('You cannot modify an employee from another company');
     }
+    this.assertCanManageTargetAccount(employee as any, user, 'enroll face for');
 
     const fileBuffer = this.validateAndDecodeFaceBuffer(photoData);
     const prepared = await this.extractAndSaveFacePhoto(employee.id, fileBuffer);
@@ -1277,6 +1347,7 @@ export class EmployeesService {
 
     const employee = await this.prisma.employee.findUnique({
       where: { id: targetEmployeeId },
+      include: { user: { include: { roles: { include: { role: true } } } } },
     });
     if (!employee) {
       throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
@@ -1284,6 +1355,10 @@ export class EmployeesService {
     const isSuperAdmin = user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN');
     if (!isSuperAdmin && employee.companyId !== user.companyId) {
       throw new ForbiddenException('You cannot modify an employee from another company');
+    }
+    this.assertCanManageTargetAccount(employee as any, user, 'review face enrollment for');
+    if (!isSuperAdmin && employee.userId === user.id && decision === 'APPROVE') {
+      throw new ForbiddenException('You cannot approve your own self-enrolled face reference photo');
     }
     if (!employee.faceEnrolledAt) {
       throw new BadRequestException('Employee has no enrolled face photo to review');
@@ -1353,6 +1428,7 @@ export class EmployeesService {
   async resetTrustedDevices(targetEmployeeId: string, user: AuthenticatedUser) {
     const employee = await this.prisma.employee.findUnique({
       where: { id: targetEmployeeId },
+      include: { user: { include: { roles: { include: { role: true } } } } },
     });
     if (!employee) {
       throw new NotFoundException(`Employee with ID ${targetEmployeeId} not found`);
@@ -1360,6 +1436,7 @@ export class EmployeesService {
     if (!user.isSuperAdmin && employee.companyId !== user.companyId) {
       throw new ForbiddenException('You cannot modify an employee from another company');
     }
+    this.assertCanManageTargetAccount(employee as any, user, 'reset trusted devices for');
 
     const res = await this.prisma.trustedDevice.updateMany({
       where: { userId: employee.userId, isActive: true },
@@ -1420,7 +1497,7 @@ export class EmployeesService {
         });
 
         if (existingEmp) {
-          await this.updateFromBulk(existingEmp.id, scopedDto, scopedDto.companyId, isSuperAdmin);
+          await this.updateFromBulk(existingEmp.id, scopedDto, scopedDto.companyId, isSuperAdmin, user);
           results.updatedCount++;
           results.successCount++;
         } else {
@@ -1444,12 +1521,22 @@ export class EmployeesService {
     dto: CreateEmployeeDto,
     targetCompanyId?: string,
     isSuperAdmin = false,
+    caller?: AuthenticatedUser,
   ) {
+    const existing = await this.prisma.employee.findUnique?.({
+      where: { id },
+      include: { user: { include: { roles: { include: { role: true } } } } },
+    });
+    const resolvedCompanyId = targetCompanyId || existing?.companyId;
+    if (caller && existing) {
+      this.assertCanManageTargetAccount(existing as any, caller, 'bulk-update');
+    }
+
     let designationId = dto.designationId || undefined;
     const desigTitle = dto.designationTitle?.trim() || (dto as any).designation?.trim();
-    if (!designationId && desigTitle && targetCompanyId) {
+    if (!designationId && desigTitle && resolvedCompanyId) {
       const existingDesig = await this.prisma.designation.findFirst({
-        where: { companyId: targetCompanyId, title: desigTitle },
+        where: { companyId: resolvedCompanyId, title: desigTitle },
       });
       if (existingDesig) {
         designationId = existingDesig.id;
@@ -1457,7 +1544,7 @@ export class EmployeesService {
         const code = desigTitle.toUpperCase().replace(/[^A-Z0-9]/g, '_').substring(0, 40);
         const created = await this.prisma.designation.create({
           data: {
-            companyId: targetCompanyId,
+            companyId: resolvedCompanyId,
             title: desigTitle,
             code: `${code}_${Math.floor(1000 + Math.random() * 9000)}`,
           },
@@ -1469,19 +1556,34 @@ export class EmployeesService {
     const deptTitle = dto.departmentTitle?.trim() || (dto as any).department?.trim() || (dto as any).departmentName?.trim();
     const departmentId =
       dto.departmentId ||
-      (await this.resolveDepartmentId(this.prisma, targetCompanyId, deptTitle)) ||
+      (await this.resolveDepartmentId(this.prisma, resolvedCompanyId, deptTitle)) ||
       undefined;
 
     const mgrRef = dto.reportingManager?.trim() || (dto as any).reporting_manager?.trim();
     const resolvedMgrId =
       dto.reportingManagerId ||
-      (await this.resolveReportingManagerId(this.prisma, targetCompanyId, mgrRef)) ||
+      (await this.resolveReportingManagerId(this.prisma, resolvedCompanyId, mgrRef)) ||
       undefined;
     const reportingManagerId = resolvedMgrId && resolvedMgrId !== id ? resolvedMgrId : undefined;
 
+    if (resolvedCompanyId) {
+      await this.validateEmployeeCompanyRelations(
+        this.prisma,
+        resolvedCompanyId,
+        {
+          departmentId: departmentId || null,
+          designationId: designationId || null,
+          officeLocationId: dto.officeLocationId || null,
+          shiftId: dto.shiftId || null,
+          reportingManagerId: reportingManagerId || null,
+        },
+        id,
+      );
+    }
+
     const deviceId = dto.deviceUserId || (dto as any).device_user_id;
 
-    return this.prisma.employee.update({
+    const updated = await this.prisma.employee.update({
       where: { id },
       data: {
         firstName: dto.firstName || undefined,
@@ -1494,6 +1596,7 @@ export class EmployeesService {
         ...(isSuperAdmin && dto.workLocationType ? { workLocationType: dto.workLocationType } : {}),
       },
     });
+    return this.sanitizeEmployeeRecord(updated);
   }
 
   async deactivate(id: string, user: AuthenticatedUser) {
@@ -1536,7 +1639,7 @@ export class EmployeesService {
         );
       }
 
-      return updated;
+      return this.sanitizeEmployeeRecord(updated);
     });
   }
 

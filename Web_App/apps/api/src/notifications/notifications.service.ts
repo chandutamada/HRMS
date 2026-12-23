@@ -143,26 +143,39 @@ export class NotificationsService {
     const refId = `feed:${dto.type || 'announcement'}${dto.expires_at ? ':' + dto.expires_at : ''}`;
     const mappedType = dto.type === 'alert' ? NotificationType.SYSTEM : NotificationType.CIRCULAR;
 
-    // Create notifications for all company users
-    const createdNotifs = await this.prisma.$transaction(
-      users.map((u) =>
-        this.prisma.notification.create({
-          data: {
-            userId: u.id,
-            companyId: companyId || null,
-            title: dto.title,
-            message: dto.message,
-            type: mappedType,
-            referenceId: refId,
-          },
-        }),
-      ),
-    );
+    // Create notifications in bulk (prevents sequential N+1 transaction timeouts)
+    let createdCount = 0;
+    const rows = users.map((u) => ({
+      userId: u.id,
+      companyId: companyId || null,
+      title: dto.title,
+      message: dto.message,
+      type: mappedType,
+      referenceId: refId,
+    }));
+
+    if (rows.length > 0) {
+      for (let i = 0; i < rows.length; i += 500) {
+        const res = await this.prisma.notification.createMany({
+          data: rows.slice(i, i + 500),
+        });
+        createdCount += res.count;
+      }
+    }
+
+    const firstCreated =
+      rows.length > 0
+        ? await this.prisma.notification.findFirst({
+            where: { companyId: companyId || null, referenceId: refId, title: dto.title },
+            orderBy: { createdAt: 'desc' },
+            select: { id: true },
+          })
+        : null;
 
     if (this.trackingGateway) {
       try {
         const payload = {
-          id: createdNotifs[0]?.id || 'created',
+          id: firstCreated?.id || 'created',
           type: dto.type,
           title: dto.title,
           message: dto.message,
@@ -180,9 +193,9 @@ export class NotificationsService {
 
     return {
       success: true,
-      count: createdNotifs.length,
+      count: createdCount,
       item: {
-        id: createdNotifs[0]?.id || 'created',
+        id: firstCreated?.id || 'created',
         type: dto.type,
         title: dto.title,
         message: dto.message,
@@ -200,27 +213,24 @@ export class NotificationsService {
     if (!isSuperAdmin && notif.companyId !== user.companyId) {
       throw new ForbiddenException('Cannot delete announcement from another company');
     }
+    if (!notif.referenceId || !notif.referenceId.startsWith('feed:')) {
+      throw new BadRequestException('Only feed announcements, alerts, or greetings can be deleted via this endpoint');
+    }
 
     const deletedCount = await this.prisma.$transaction(async (tx) => {
-      let count = 0;
-      if (notif.referenceId && notif.referenceId.startsWith('feed:')) {
-        const res = await tx.notification.deleteMany({
-          where: {
-            companyId: notif.companyId,
-            title: notif.title,
-            message: notif.message,
-            referenceId: notif.referenceId,
-            createdAt: {
-              gte: new Date(notif.createdAt.getTime() - 10000),
-              lte: new Date(notif.createdAt.getTime() + 10000),
-            },
+      const res = await tx.notification.deleteMany({
+        where: {
+          companyId: notif.companyId,
+          title: notif.title,
+          message: notif.message,
+          referenceId: notif.referenceId,
+          createdAt: {
+            gte: new Date(notif.createdAt.getTime() - 10000),
+            lte: new Date(notif.createdAt.getTime() + 10000),
           },
-        });
-        count = res.count;
-      } else {
-        await tx.notification.delete({ where: { id } });
-        count = 1;
-      }
+        },
+      });
+      const count = res.count;
 
       await tx.auditLog?.create?.({
         data: {
@@ -315,9 +325,11 @@ export class NotificationsService {
     });
 
     if (!setting) {
+      // Only fall back to global un-scoped default (never another tenant's setting)
       setting = await this.prisma.applicationSetting.findFirst({
         where: {
           key: 'thought_of_the_day',
+          companyId: null,
         },
       });
     }
@@ -326,6 +338,10 @@ export class NotificationsService {
 
     try {
       const parsed = JSON.parse(setting.value);
+      if (parsed && typeof parsed === 'object') {
+        const { updatedBy: _ub, ...publicThought } = parsed;
+        return publicThought;
+      }
       return parsed;
     } catch {
       return { thought: setting.value, author: null, date: null };

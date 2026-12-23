@@ -3,6 +3,8 @@ import {
   IsNotEmpty,
   IsString,
   IsArray,
+  ArrayMinSize,
+  MaxLength,
   IsOptional,
   IsBoolean,
   IsEnum,
@@ -13,6 +15,7 @@ export class CreateCircularDto {
   @ApiProperty({ example: 'Annual Performance Appraisal Cycle 2026' })
   @IsNotEmpty()
   @IsString()
+  @MaxLength(200)
   title: string;
 
   @ApiProperty({
@@ -20,6 +23,7 @@ export class CreateCircularDto {
   })
   @IsNotEmpty()
   @IsString()
+  @MaxLength(10000)
   content: string;
 
   @ApiProperty({
@@ -28,6 +32,8 @@ export class CreateCircularDto {
   })
   @IsNotEmpty()
   @IsArray()
+  @ArrayMinSize(1)
+  @IsString({ each: true })
   targetCompanyCodes: string[];
 
   @ApiProperty({ required: false, default: true })

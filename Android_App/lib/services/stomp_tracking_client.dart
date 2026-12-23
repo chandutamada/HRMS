@@ -65,14 +65,13 @@ class StompTrackingClient {
       if (wsBase.startsWith('http://')) wsBase = wsBase.replaceFirst('http://', 'ws://');
       if (wsBase.startsWith('https://')) wsBase = wsBase.replaceFirst('https://', 'wss://');
 
-      final tokenParam = jwtToken != null
-          ? '&token=${Uri.encodeComponent(jwtToken!)}'
-          : '';
       final fullUri =
-          '$wsBase/tracking/socket.io/?EIO=4&transport=websocket$tokenParam';
+          '$wsBase/tracking/socket.io/?EIO=4&transport=websocket';
 
-      _socket = await WebSocket.connect(fullUri)
-          .timeout(const Duration(seconds: 6));
+      _socket = await WebSocket.connect(
+        fullUri,
+        headers: jwtToken != null ? {'Authorization': 'Bearer $jwtToken'} : null,
+      ).timeout(const Duration(seconds: 6));
 
       _socket!.listen(
         _onData,

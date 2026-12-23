@@ -254,7 +254,7 @@ export class AttendanceService {
 
     const lastLive = await this.prisma.liveLocation?.findUnique?.({
       where: { userId },
-      select: { latitude: true, longitude: true, updatedAt: true },
+      select: { latitude: true, longitude: true, updatedAt: true, isWithinGeofence: true },
     });
     if (lastLive?.updatedAt) {
       candidates.push({
@@ -308,6 +308,12 @@ export class AttendanceService {
         return {
           corroborated: false,
           reason: `[LiveLocationMismatch:${Math.round(liveDriftMeters)}m]`,
+        };
+      }
+      if (lastLive.isWithinGeofence === false) {
+        return {
+          corroborated: false,
+          reason: '[LiveLocationOutsideGeofence]',
         };
       }
     }
@@ -416,13 +422,15 @@ export class AttendanceService {
       throw new NotFoundException('Employee record not found');
     }
 
-    let office = employee.officeLocation;
+    let office = employee.officeLocation && (employee.officeLocation as any).isActive !== false
+      ? employee.officeLocation
+      : null;
     const shift = employee.shift;
 
-    // Check all authorized company offices if no primary office or to allow multi-office punching
+    // Check all active authorized company offices if no primary office or to allow multi-office punching
     const allCompanyOffices = employee.companyId
       ? await this.prisma.officeLocation.findMany({
-          where: { companyId: employee.companyId },
+          where: { companyId: employee.companyId, isActive: true },
         })
       : [];
 
@@ -484,11 +492,10 @@ export class AttendanceService {
     if (dto.isMocked) {
       validationStatus = GeofenceValidationStatus.MOCKED_LOCATION;
       throw new BadRequestException('Punch rejected: Mock GPS location provider detected.');
-    } else if (dto.accuracyMeters > 100) {
-      validationStatus = GeofenceValidationStatus.INACCURATE_GPS;
-      suspicionNotes.push(`High GPS inaccuracy: ${dto.accuracyMeters}m (Threshold: 100m)`);
-    } else if (isOfficeEmployee) {
-      // Office employees: enforce customized office geofence radius validation (as configured by HR, default 50m). Reject if outside.
+    }
+
+    if (isOfficeEmployee) {
+      // Office employees: ALWAYS enforce customized office geofence radius validation regardless of GPS accuracy
       const officeRadius = Number(office.radiusMeters) > 0 ? Number(office.radiusMeters) : 50;
       if (distanceMeters > officeRadius) {
         validationStatus = GeofenceValidationStatus.OUTSIDE_GEOFENCE;
@@ -497,9 +504,20 @@ export class AttendanceService {
           `Punch rejected: You are outside the strict office geofence perimeter (${Math.round(distanceMeters)}m from ${office.name}, maximum allowed radius: ${officeRadius}m). Office employees must ${actionName} from inside the office boundary.`,
         );
       }
+      if (dto.accuracyMeters > 100) {
+        validationStatus = GeofenceValidationStatus.INACCURATE_GPS;
+        holdForReview = true;
+        suspicionNotes.push(`High GPS inaccuracy: ${dto.accuracyMeters}m (Threshold: 100m)`);
+      }
     } else {
+      if (dto.accuracyMeters > 100) {
+        validationStatus = GeofenceValidationStatus.INACCURATE_GPS;
+        holdForReview = true;
+        suspicionNotes.push(`High GPS inaccuracy: ${dto.accuracyMeters}m (Threshold: 100m)`);
+      } else {
+        validationStatus = GeofenceValidationStatus.VALID;
+      }
       // Field employees: bypass office geofence radius validation unless recently reclassified from ON_SITE -> FIELD
-      validationStatus = GeofenceValidationStatus.VALID;
       const reclassApprovedAt = (employee as any).reclassificationApprovedAt;
       if (reclassApprovedAt && !isWithin) {
         const windowHours = Math.max(
@@ -1323,7 +1341,7 @@ export class AttendanceService {
       availableOffices: employee?.companyId
         ? (
             await this.prisma.officeLocation.findMany({
-              where: { companyId: employee.companyId },
+              where: { companyId: employee.companyId, isActive: true },
               select: {
                 id: true,
                 name: true,
@@ -1389,8 +1407,13 @@ export class AttendanceService {
   ) {
     const isHrOrAdmin =
       user.isSuperAdmin ||
+      user.roles.includes('SUPER_ADMIN') ||
       user.roles.includes('HR_ADMIN') ||
       user.roles.includes('HR_MANAGER');
+
+    if (!isHrOrAdmin && !user.employeeId) {
+      throw new BadRequestException('Employee profile required');
+    }
 
     const targetEmployeeId = isHrOrAdmin ? params.employeeId : user.employeeId;
     const targetCompanyId =
@@ -1398,8 +1421,13 @@ export class AttendanceService {
       user.activeCompanyId ||
       (user.isSuperAdmin ? undefined : user.companyId);
 
-    const page = params.page ? Number(params.page) : 1;
-    const limit = params.limit ? Number(params.limit) : 31;
+    const parsedPage = Number(params.page);
+    const parsedLimit = Number(params.limit);
+    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.trunc(parsedPage) : 1;
+    const limit =
+      Number.isFinite(parsedLimit) && parsedLimit >= 1
+        ? Math.min(200, Math.trunc(parsedLimit))
+        : 31;
     const skip = (page - 1) * limit;
 
     const where: any = {};
@@ -1412,8 +1440,8 @@ export class AttendanceService {
 
     if (params.startDate && params.endDate) {
       where.date = {
-        gte: new Date(params.startDate),
-        lte: new Date(params.endDate),
+        gte: parseDateOnlyUtc(params.startDate),
+        lte: parseDateOnlyUtc(params.endDate),
       };
     }
 
@@ -1993,14 +2021,17 @@ export class AttendanceService {
           const diffMs = Math.max(0, checkOutTime.getTime() - record.firstCheckIn.getTime());
           const totalWorkMinutes = Math.floor(diffMs / (1000 * 60));
 
-          await this.prisma.attendanceRecord.update({
-            where: { id: record.id },
+          const claimed = await this.prisma.attendanceRecord.updateMany({
+            where: { id: record.id, lastCheckOut: null },
             data: {
               lastCheckOut: checkOutTime,
               totalWorkMinutes,
               remarks: `Auto Punch-Out at 17:30 (Shift End: verified inside geofence)`,
             },
           });
+          if (claimed.count !== 1) {
+            continue;
+          }
 
           await this.prisma.attendanceEvent.create({
             data: {
