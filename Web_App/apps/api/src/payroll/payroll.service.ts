@@ -23,6 +23,7 @@ import {
   NotificationType,
 } from '@prisma/client';
 import { generatePayslipPdfBuffer } from './utils/payslip-pdf.util';
+import { getIstTodayUtcMidnight } from '../common/utils/date.util';
 import {
   generateDetailSummaryExcel,
   DetailSummaryData,
@@ -1472,6 +1473,15 @@ export class PayrollService {
     }
 
     const { year, month } = dto;
+    const istToday = getIstTodayUtcMidnight();
+    const currentYm = istToday.getUTCFullYear() * 12 + (istToday.getUTCMonth() + 1);
+    const targetYm = year * 12 + month;
+    if (targetYm > currentYm) {
+      throw new BadRequestException(
+        `Cannot finalize future payroll period ${month}/${year}`,
+      );
+    }
+
     const startDate = new Date(year, month - 1, 1);
     const endDate = new Date(year, month, 0);
     const totalDaysInMonth = endDate.getDate();
@@ -1490,7 +1500,51 @@ export class PayrollService {
         throw new ConflictException(`Payroll period ${month}/${year} is already FINALIZED`);
       }
 
-      // 1. Ensure period
+      // 1. Validate active employees and salary structures BEFORE locking the period as FINALIZED
+      const employees = await tx.employee.findMany({
+        where: {
+          companyId: targetCompanyId,
+          employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
+        },
+        include: {
+          salaryStructures: {
+            where: { isActive: true },
+            orderBy: { effectiveDate: 'desc' },
+            take: 1,
+          },
+          ...(existingPeriod
+            ? {
+                payrollRecords: {
+                  where: { payrollPeriodId: existingPeriod.id },
+                  take: 1,
+                },
+              }
+            : {}),
+          attendanceRecords: {
+            where: { date: { gte: startDate, lte: endDate } },
+          },
+        },
+      });
+
+      if (employees.length === 0) {
+        throw new BadRequestException(
+          `Cannot finalize payroll period ${month}/${year}: no active employees found`,
+        );
+      }
+
+      const missingSalaryEmployees = employees.filter(
+        (emp: any) => !emp.payrollRecords?.[0] && !emp.salaryStructures?.[0],
+      );
+      if (missingSalaryEmployees.length > 0) {
+        const missingList = missingSalaryEmployees
+          .map((e: any) => e.employeeCode || `${e.firstName} ${e.lastName}`.trim() || e.id)
+          .join(', ');
+        throw new BadRequestException(
+          `Cannot finalize payroll period ${month}/${year}: active employee(s) have no salary structure configured (${missingList})`,
+        );
+      }
+
+      // 2. Lock period as FINALIZED only after all prerequisites pass
       const payrollPeriod = await tx.payrollPeriod.upsert({
         where: {
           companyId_year_month: {
@@ -1517,32 +1571,10 @@ export class PayrollService {
         },
       });
 
-      // 2. Fetch all employees in this company
-      const employees = await tx.employee.findMany({
-        where: {
-          companyId: targetCompanyId,
-          employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
-        },
-        include: {
-          salaryStructures: {
-            where: { isActive: true },
-            orderBy: { effectiveDate: 'desc' },
-            take: 1,
-          },
-          payrollRecords: {
-            where: { payrollPeriodId: payrollPeriod.id },
-            take: 1,
-          },
-          attendanceRecords: {
-            where: { date: { gte: startDate, lte: endDate } },
-          },
-        },
-      });
-
       let finalizedCount = 0;
 
       for (const emp of employees) {
-        const existingRecord = emp.payrollRecords[0];
+        const existingRecord = (emp as any).payrollRecords?.[0];
 
         if (existingRecord) {
           if (existingRecord.status !== PayrollRecordStatus.FINALIZED) {
@@ -1665,6 +1697,83 @@ export class PayrollService {
         month,
         finalizedEmployees: finalizedCount,
         message: `Payroll finalized successfully for all ${finalizedCount} employees. Official payslips released.`,
+      };
+    });
+  }
+
+  async reopenPayrollPeriod(
+    payrollPeriodId: string,
+    reason: string,
+    user: AuthenticatedUser,
+  ) {
+    const isSuperAdmin = Boolean(user.isSuperAdmin || user.roles?.includes('SUPER_ADMIN'));
+    const isAdmin = isSuperAdmin || Boolean(user.roles?.includes('HR_ADMIN'));
+    if (!isAdmin) {
+      throw new ForbiddenException('Only HR_ADMIN or SUPER_ADMIN can reopen a finalized payroll period');
+    }
+
+    const cleanReason = reason?.trim();
+    if (!cleanReason) {
+      throw new BadRequestException('Reason is required to reopen a finalized payroll period');
+    }
+
+    const period = await this.prisma.payrollPeriod.findUnique({
+      where: { id: payrollPeriodId },
+    });
+    if (!period) {
+      throw new NotFoundException('Payroll period not found');
+    }
+    if (!isSuperAdmin && period.companyId !== user.companyId) {
+      throw new ForbiddenException('Cannot reopen payroll period of another company');
+    }
+    if (period.status !== PayrollStatus.FINALIZED) {
+      throw new BadRequestException('Only FINALIZED payroll periods can be reopened');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.payrollPeriod.update({
+        where: { id: payrollPeriodId },
+        data: {
+          status: PayrollStatus.REVIEW,
+          finalizedAt: null,
+          finalizedById: null,
+        },
+      });
+
+      const revertedRecords = await tx.payrollRecord.updateMany({
+        where: { payrollPeriodId, status: PayrollRecordStatus.FINALIZED },
+        data: {
+          status: PayrollRecordStatus.CALCULATED,
+          payslipGenerated: false,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          companyId: period.companyId,
+          actorId: user.id,
+          actorEmail: user.email,
+          action: 'PAYROLL_PERIOD_REOPENED',
+          entityName: 'PayrollPeriod',
+          entityId: payrollPeriodId,
+          beforeJson: JSON.stringify({
+            status: PayrollStatus.FINALIZED,
+            year: period.year,
+            month: period.month,
+          }),
+          afterJson: JSON.stringify({
+            status: PayrollStatus.REVIEW,
+            revertedRecords: revertedRecords.count,
+          }),
+          reason: cleanReason,
+        },
+      });
+
+      return {
+        success: true,
+        payrollPeriodId: updated.id,
+        status: updated.status,
+        revertedRecords: revertedRecords.count,
       };
     });
   }

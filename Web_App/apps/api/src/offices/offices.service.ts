@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -112,6 +113,14 @@ export class OfficesService {
 
     if (!targetCompanyId) {
       throw new BadRequestException('Company ID is required to create an office');
+    }
+
+    const existingCode = await this.prisma.officeLocation.findFirst({
+      where: { companyId: targetCompanyId, code: dto.code },
+      select: { id: true, isActive: true },
+    });
+    if (existingCode) {
+      throw new ConflictException(`Office location with code "${dto.code}" already exists in this company`);
     }
 
     const office = await this.prisma.officeLocation.create({
@@ -249,10 +258,14 @@ export class OfficesService {
         data: { officeLocationId: null },
       });
 
-      // 2. Soft-delete the office location so geofenceAuditLog and attendanceEvent history stay intact
+      // 2. Soft-delete the office location and free its code for reuse while preserving geofenceAuditLog & attendanceEvent history
+      const deactivatedCode = `${office.code.slice(0, 36)}_d_${Date.now().toString(36)}`.slice(0, 50);
       await tx.officeLocation.update({
         where: { id },
-        data: { isActive: false },
+        data: {
+          isActive: false,
+          code: deactivatedCode,
+        },
       });
 
       // 3. Create System Audit Log

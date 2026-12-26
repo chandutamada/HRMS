@@ -8,6 +8,7 @@ import {
   IsArray,
   ValidateNested,
   ArrayMaxSize,
+  MaxLength,
   IsInt,
   Min,
   Max,
@@ -365,5 +366,13 @@ export class FinalizeAllPayrollDto {
   @IsOptional()
   @IsString()
   companyId?: string;
+}
+
+export class ReopenPayrollPeriodDto {
+  @ApiProperty({ example: 'Correction required for newly onboarded employee salary structure' })
+  @IsNotEmpty()
+  @IsString()
+  @MaxLength(500)
+  reason: string;
 }
 

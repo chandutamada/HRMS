@@ -10,11 +10,47 @@ import {
   ArrayMaxSize,
   MaxLength,
   ValidateNested,
+  Validate,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
+  ValidationArguments,
   Min,
   Max,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { WorkLocationType } from '@prisma/client';
+
+const MIN_VALID_TRACKING_TS_MS = Date.UTC(2024, 0, 1);
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+@ValidatorConstraint({ name: 'IsValidTrackingTimestamp', async: false })
+export class IsValidTrackingTimestampConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown): boolean {
+    if (value === undefined || value === null || value === '') return false;
+    let parsed: Date;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return false;
+      parsed = new Date(value);
+    } else if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return false;
+      const num = Number(trimmed);
+      parsed =
+        !Number.isNaN(num) && Number.isFinite(num) && num > 1_000_000_000
+          ? new Date(num)
+          : new Date(trimmed);
+    } else {
+      return false;
+    }
+    const ms = parsed.getTime();
+    if (Number.isNaN(ms)) return false;
+    return ms >= MIN_VALID_TRACKING_TS_MS && ms <= Date.now() + MAX_FUTURE_SKEW_MS;
+  }
+
+  defaultMessage(args: ValidationArguments): string {
+    return `${args.property} must be a valid timestamp between 2024-01-01 and current time`;
+  }
+}
 
 export class UpdateLiveLocationDto {
   @ApiProperty({ example: 12.9716, description: 'Current device GPS latitude' })
@@ -96,6 +132,7 @@ export class RoutePointDto {
 
   @ApiProperty({ example: 1729350000000, description: 'Epoch millisecond timestamp or ISO date' })
   @IsNotEmpty()
+  @Validate(IsValidTrackingTimestampConstraint)
   ts: number | string;
 }
 
@@ -116,10 +153,12 @@ export class CheckpointDto {
 
   @ApiProperty({ example: 1729350300000, description: 'Arrival epoch millisecond or ISO date' })
   @IsNotEmpty()
+  @Validate(IsValidTrackingTimestampConstraint)
   arrivedAt: number | string;
 
   @ApiProperty({ required: false, example: 1729350600000, description: 'Departure epoch millisecond or ISO date' })
   @IsOptional()
+  @Validate(IsValidTrackingTimestampConstraint)
   departedAt?: number | string;
 
   @ApiProperty({ required: false, example: 1 })
@@ -143,10 +182,12 @@ export class SessionSyncRequestDto {
 
   @ApiProperty({ example: 1729350000000, description: 'Session start epoch millisecond or ISO date' })
   @IsNotEmpty()
+  @Validate(IsValidTrackingTimestampConstraint)
   startTime: number | string;
 
   @ApiProperty({ required: false, example: 1729357200000, description: 'Session end epoch millisecond or ISO date' })
   @IsOptional()
+  @Validate(IsValidTrackingTimestampConstraint)
   endTime?: number | string;
 
   @ApiProperty({ required: false, example: 4.82, description: 'Total distance in kilometers' })

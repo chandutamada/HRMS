@@ -19,6 +19,7 @@ import {
   GenerateIndividualPayslipDto,
   BulkUploadPayrollDto,
   FinalizeAllPayrollDto,
+  ReopenPayrollPeriodDto,
 } from './dto/payroll.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
@@ -104,6 +105,17 @@ export class PayrollController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.payrollService.finalizePayroll(id, user);
+  }
+
+  @Put('periods/:id/reopen')
+  @Roles('SUPER_ADMIN', 'HR_ADMIN')
+  @ApiOperation({ summary: 'Reopen a finalized payroll period for corrections (HR_ADMIN / SUPER_ADMIN, audited)' })
+  reopenPeriod(
+    @Param('id') id: string,
+    @Body() dto: ReopenPayrollPeriodDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.payrollService.reopenPayrollPeriod(id, dto.reason, user);
   }
 
   @Post('individual-generate')

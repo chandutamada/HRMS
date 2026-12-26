@@ -22,6 +22,8 @@ import { TrackingTraccarController } from '../tracking/tracking-traccar.controll
 import { TrackingController } from '../tracking/tracking.controller';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { TrackingService } from '../tracking/tracking.service';
+import { SessionSyncRequestDto } from '../tracking/dto/tracking.dto';
+import { PayrollController } from '../payroll/payroll.controller';
 import { ShiftsController } from '../employees/shifts.controller';
 import { CreateShiftDto } from '../employees/dto/shift.dto';
 import { EmployeesService } from '../employees/employees.service';
@@ -2544,7 +2546,10 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     expect(officePrisma.officeLocation.delete).not.toHaveBeenCalled();
     expect(officePrisma.officeLocation.update).toHaveBeenCalledWith({
       where: { id: 'off-1' },
-      data: { isActive: false },
+      data: expect.objectContaining({
+        isActive: false,
+        code: expect.stringMatching(/^HQ_d_/),
+      }),
     });
   });
 
@@ -2768,20 +2773,164 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     const finNoSalaryPrisma: any = {
       payrollPeriod: {
         findUnique: jest.fn().mockResolvedValue(null),
-        upsert: jest.fn().mockResolvedValue({ id: 'pp-new', status: 'FINALIZED' }),
+        upsert: jest.fn(),
       },
       employee: {
         findMany: jest.fn().mockResolvedValue([
-          { id: 'emp-nosal', userId: 'u-ns', salaryStructures: [], payrollRecords: [], attendanceRecords: [] },
+          { id: 'emp-nosal', employeeCode: 'EMP_NOSAL', userId: 'u-ns', salaryStructures: [], payrollRecords: [], attendanceRecords: [] },
         ]),
       },
       payrollRecord: { create: jest.fn() },
       notification: { create: jest.fn() },
-      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-fin' }) },
+      auditLog: { create: jest.fn() },
       $transaction: jest.fn(async (cb: any) => cb(finNoSalaryPrisma)),
     };
-    const finRes = await new PayrollService(finNoSalaryPrisma).finalizeAllPayroll({ year: 2026, month: 11 } as any, hrCaller);
-    expect(finRes.finalizedEmployees).toBe(0);
+    await expect(
+      new PayrollService(finNoSalaryPrisma).finalizeAllPayroll({ year: 2026, month: 11 } as any, hrCaller),
+    ).rejects.toThrow(BadRequestException);
+    expect(finNoSalaryPrisma.payrollPeriod.upsert).not.toHaveBeenCalled();
     expect(finNoSalaryPrisma.payrollRecord.create).not.toHaveBeenCalled();
+  });
+
+  // #17 FinalizeAll future/missing-salary guards & reopen, route speed plausibility, manualOverride rank check, timestamp validation, and office code reuse
+  it('#17 blocks future/incomplete finalizeAll, adds HR_ADMIN reopen, drops >150km/h zigzag route hops, checks manualOverride rank, rejects invalid/future sync timestamps, and frees deleted office codes', async () => {
+    const hrManager: any = { id: 'hr-m', email: 'hrm@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_MANAGER'] };
+    const hrAdmin: any = { id: 'hr-a', email: 'hra@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] };
+    const empCaller: any = { id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] };
+
+    // 1) finalizeAllPayroll rejects future months (year 2099) & reopenPayrollPeriod is HR_ADMIN/SUPER_ADMIN only with audit log
+    const reopenRoles = Reflect.getMetadata(ROLES_KEY, PayrollController.prototype.reopenPeriod);
+    expect(reopenRoles).toEqual(['SUPER_ADMIN', 'HR_ADMIN']);
+
+    const futurePayrollSvc = new PayrollService({} as any);
+    await expect(
+      futurePayrollSvc.finalizeAllPayroll({ year: 2099, month: 1 } as any, hrManager),
+    ).rejects.toThrow(BadRequestException);
+
+    const reopenPrisma: any = {
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue({ id: 'pp-1', companyId: 'comp-1', status: 'FINALIZED', year: 2026, month: 10 }),
+        update: jest.fn().mockResolvedValue({ id: 'pp-1', status: 'REVIEW' }),
+      },
+      payrollRecord: { updateMany: jest.fn().mockResolvedValue({ count: 3 }) },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-reopen' }) },
+      $transaction: jest.fn(async (cb: any) => cb(reopenPrisma)),
+    };
+    const reopenSvc = new PayrollService(reopenPrisma);
+    await expect(reopenSvc.reopenPayrollPeriod('pp-1', 'Fixing missing salary', hrManager)).rejects.toThrow(ForbiddenException);
+    const reopenRes = await reopenSvc.reopenPayrollPeriod('pp-1', 'Fixing missing salary', hrAdmin);
+    expect(reopenRes.status).toBe('REVIEW');
+    expect(reopenRes.revertedRecords).toBe(3);
+    expect(reopenPrisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ action: 'PAYROLL_PERIOD_REOPENED', entityId: 'pp-1' }),
+      }),
+    );
+
+    // 2), 4), 6) TrackingService.syncSession drops >150 km/h zigzag hops, rejects invalid/2020/2099 timestamps & endTime < startTime
+    const trackPrisma: any = {
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 'emp-1', companyId: 'comp-1' }) },
+      trackingSession: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn(async ({ create }: any) => ({ id: create.id, distanceKm: create.distanceKm })),
+      },
+      routePoint: { deleteMany: jest.fn(), createMany: jest.fn() },
+      checkpoint: { deleteMany: jest.fn(), createMany: jest.fn() },
+      $transaction: jest.fn(async (cb: any) => cb(trackPrisma)),
+    };
+    const trackSvc = new TrackingService(trackPrisma);
+
+    const nowMs = Date.now();
+    // High-speed zigzag: 9.9 km in 500ms (~71,280 km/h) -> excluded from distanceKm
+    const zigzagRes = await trackSvc.syncSession(
+      {
+        id: 'sess-zigzag',
+        startTime: nowMs - 10_000,
+        endTime: nowMs - 1_000,
+        routePoints: [
+          { lat: 17.7, lng: 83.3, ts: nowMs - 9_000 },
+          { lat: 17.789, lng: 83.3, ts: nowMs - 8_500 },
+          { lat: 17.7, lng: 83.3, ts: nowMs - 8_000 },
+        ],
+        checkpoints: [],
+      },
+      empCaller,
+    );
+    expect(zigzagRes.distanceKm).toBe(0);
+
+    // Invalid timestamp rejected at both DTO and service layers (never reaches Prisma createMany)
+    const badTsDto = plainToInstance(SessionSyncRequestDto, {
+      id: 'sess-bad',
+      startTime: nowMs - 5_000,
+      routePoints: [{ lat: 17.7, lng: 83.3, ts: 'garbage' }],
+      checkpoints: [],
+    });
+    expect((await validate(badTsDto)).length).toBeGreaterThan(0);
+
+    await expect(
+      trackSvc.syncSession(
+        {
+          id: 'sess-bad-svc',
+          startTime: nowMs - 5_000,
+          routePoints: [{ lat: 17.7, lng: 83.3, ts: 'garbage' }],
+          checkpoints: [],
+        } as any,
+        empCaller,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // endTime before startTime, 2020 historical start, and future 2099 end rejected
+    await expect(
+      trackSvc.syncSession(
+        { id: 's-order', startTime: nowMs - 1_000, endTime: nowMs - 5_000, routePoints: [], checkpoints: [] },
+        empCaller,
+      ),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      trackSvc.syncSession(
+        { id: 's-2020', startTime: '2020-01-01T00:00:00Z', routePoints: [], checkpoints: [] },
+        empCaller,
+      ),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      trackSvc.syncSession(
+        { id: 's-2099', startTime: nowMs - 5_000, endTime: '2099-01-01T00:00:00Z', routePoints: [], checkpoints: [] },
+        empCaller,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 3) AttendanceService.manualOverride rejects HR_MANAGER targeting a SUPER_ADMIN employee
+    const attOverridePrisma: any = {
+      employee: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'emp-sa',
+          companyId: 'comp-1',
+          user: { id: 'u-sa', isSuperAdmin: true, roles: [{ role: { name: 'SUPER_ADMIN' } }] },
+        }),
+      },
+      $transaction: jest.fn(),
+    };
+    await expect(
+      new AttendanceService(attOverridePrisma).manualOverride(
+        { employeeId: 'emp-sa', date: '2026-12-26', status: AttendanceStatus.PRESENT, reason: 'test' } as any,
+        hrManager,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+    expect(attOverridePrisma.$transaction).not.toHaveBeenCalled();
+
+    // 5) OfficesService.create returns 409 ConflictException on duplicate code (instead of 500)
+    const dupOfficePrisma: any = {
+      officeLocation: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'off-1', isActive: true }),
+        create: jest.fn(),
+      },
+    };
+    await expect(
+      new OfficesService(dupOfficePrisma).create(
+        { name: 'HQ', code: 'R11', latitude: 17.7, longitude: 83.3 } as any,
+        hrManager,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(dupOfficePrisma.officeLocation.create).not.toHaveBeenCalled();
   });
 });

@@ -49,6 +49,7 @@ import {
   getIstTodayUtcMidnight,
   parseDateOnlyUtc,
 } from '../common/utils/date.util';
+import { assertCanManageTargetAccount } from '../common/utils/role-rank.util';
 
 @Injectable()
 export class AttendanceService {
@@ -1637,6 +1638,9 @@ export class AttendanceService {
   async manualOverride(dto: ManualAttendanceOverrideDto, user: AuthenticatedUser) {
     const employee = await this.prisma.employee.findUnique({
       where: { id: dto.employeeId },
+      include: {
+        user: { include: { roles: { include: { role: true } } } },
+      },
     });
 
     if (!employee) {
@@ -1646,6 +1650,8 @@ export class AttendanceService {
     if (!user.isSuperAdmin && user.companyId !== employee.companyId) {
       throw new ForbiddenException('Cannot modify attendance of another company');
     }
+
+    assertCanManageTargetAccount(employee as any, user, 'override attendance for');
 
     const targetDate = parseDateOnlyUtc(dto.date);
 

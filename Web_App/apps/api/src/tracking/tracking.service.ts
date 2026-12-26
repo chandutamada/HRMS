@@ -91,14 +91,46 @@ export class TrackingService {
   /**
    * Parse numeric timestamp (epoch ms) or ISO string to Date object
    */
-  private parseTimestamp(val: number | string | undefined | null): Date {
-    if (!val) return new Date();
-    if (typeof val === 'number') return new Date(val);
-    const num = Number(val);
-    if (!isNaN(num) && num > 1000000000) {
-      return new Date(num);
+  private static readonly MIN_VALID_TIMESTAMP_MS = Date.UTC(2024, 0, 1);
+  private static readonly MAX_FUTURE_TIMESTAMP_SKEW_MS = 5 * 60 * 1000;
+  private static readonly MAX_PLAUSIBLE_ROUTE_SPEED_KMH = 150;
+
+  private parseTimestamp(val: number | string | undefined | null, fieldName = 'timestamp'): Date {
+    if (val === undefined || val === null || val === '') {
+      throw new BadRequestException(`Valid ${fieldName} is required`);
     }
-    return new Date(val);
+
+    let parsed: Date;
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val)) {
+        throw new BadRequestException(`Invalid ${fieldName}`);
+      }
+      parsed = new Date(val);
+    } else if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) {
+        throw new BadRequestException(`Valid ${fieldName} is required`);
+      }
+      const num = Number(trimmed);
+      parsed =
+        !Number.isNaN(num) && Number.isFinite(num) && num > 1_000_000_000
+          ? new Date(num)
+          : new Date(trimmed);
+    } else {
+      throw new BadRequestException(`Invalid ${fieldName}`);
+    }
+
+    const ms = parsed.getTime();
+    if (Number.isNaN(ms)) {
+      throw new BadRequestException(`Invalid ${fieldName}`);
+    }
+    if (ms < TrackingService.MIN_VALID_TIMESTAMP_MS) {
+      throw new BadRequestException(`${fieldName} cannot be earlier than 2024-01-01`);
+    }
+    if (ms > Date.now() + TrackingService.MAX_FUTURE_TIMESTAMP_SKEW_MS) {
+      throw new BadRequestException(`${fieldName} cannot be in the future`);
+    }
+    return parsed;
   }
 
   /**
@@ -577,25 +609,91 @@ export class TrackingService {
       });
     }
 
-    const startTime = this.parseTimestamp(dto.startTime);
-    const endTime = dto.endTime ? this.parseTimestamp(dto.endTime) : null;
+    const startTime = this.parseTimestamp(dto.startTime, 'startTime');
+    const endTime = dto.endTime != null ? this.parseTimestamp(dto.endTime, 'endTime') : null;
+    if (endTime && endTime.getTime() < startTime.getTime()) {
+      throw new BadRequestException('endTime cannot precede startTime');
+    }
     const isOfficeHours = this.isWithinOfficeHours(undefined, startTime);
 
-    // Compute route distance server-side rather than trusting client-supplied distanceKm
+    // Parse & validate all route points and checkpoints BEFORE starting DB transaction
+    const parsedRoutePoints: Array<{
+      lat: number;
+      lng: number;
+      alt: number | null;
+      speed: number | null;
+      accuracy: number | null;
+      timestamp: Date;
+    }> = [];
+    let prevTsMs = -Infinity;
+    for (let i = 0; i < (dto.routePoints || []).length; i++) {
+      const pt = dto.routePoints[i];
+      if (
+        !Number.isFinite(pt?.lat) ||
+        !Number.isFinite(pt?.lng) ||
+        pt.lat < -90 ||
+        pt.lat > 90 ||
+        pt.lng < -180 ||
+        pt.lng > 180
+      ) {
+        throw new BadRequestException(`Invalid GPS coordinates at routePoints[${i}]`);
+      }
+      const ts = this.parseTimestamp(pt.ts, `routePoints[${i}].ts`);
+      if (ts.getTime() < prevTsMs) {
+        throw new BadRequestException(`routePoints timestamps must be non-decreasing (routePoints[${i}])`);
+      }
+      prevTsMs = ts.getTime();
+      parsedRoutePoints.push({
+        lat: pt.lat,
+        lng: pt.lng,
+        alt: pt.alt ?? null,
+        speed: pt.speed ?? null,
+        accuracy: pt.accuracy ?? null,
+        timestamp: ts,
+      });
+    }
+
+    const parsedCheckpoints = (dto.checkpoints || []).map((cp, idx) => {
+      if (
+        !Number.isFinite(cp?.lat) ||
+        !Number.isFinite(cp?.lng) ||
+        cp.lat < -90 ||
+        cp.lat > 90 ||
+        cp.lng < -180 ||
+        cp.lng > 180
+      ) {
+        throw new BadRequestException(`Invalid GPS coordinates at checkpoints[${idx}]`);
+      }
+      const arrivedAt = this.parseTimestamp(cp.arrivedAt, `checkpoints[${idx}].arrivedAt`);
+      const departedAt = cp.departedAt != null
+        ? this.parseTimestamp(cp.departedAt, `checkpoints[${idx}].departedAt`)
+        : null;
+      if (departedAt && departedAt.getTime() < arrivedAt.getTime()) {
+        throw new BadRequestException(`checkpoints[${idx}].departedAt cannot precede arrivedAt`);
+      }
+      return {
+        latitude: cp.lat,
+        longitude: cp.lng,
+        arrivedAt,
+        departedAt,
+        pointIndex: cp.index ?? idx,
+        notes: cp.notes ?? null,
+      };
+    });
+
+    // Compute route distance server-side counting only plausible-speed hops (<= 150 km/h and <= 10 km)
     let computedMeters = 0;
-    const validRoutePoints = (dto.routePoints || []).filter(
-      (pt) => Number.isFinite(pt.lat) && Number.isFinite(pt.lng) && pt.lat >= -90 && pt.lat <= 90 && pt.lng >= -180 && pt.lng <= 180,
-    );
-    for (let i = 1; i < validRoutePoints.length; i++) {
-      const seg = calculateHaversineDistance(
-        validRoutePoints[i - 1].lat,
-        validRoutePoints[i - 1].lng,
-        validRoutePoints[i].lat,
-        validRoutePoints[i].lng,
-      );
-      // Ignore single-hop telemetry teleportation > 10km unless elapsed time is proportional
-      if (seg <= 10000) {
-        computedMeters += seg;
+    for (let i = 1; i < parsedRoutePoints.length; i++) {
+      const prev = parsedRoutePoints[i - 1];
+      const curr = parsedRoutePoints[i];
+      const dtMs = curr.timestamp.getTime() - prev.timestamp.getTime();
+      if (dtMs <= 0) {
+        continue;
+      }
+      const segMeters = calculateHaversineDistance(prev.lat, prev.lng, curr.lat, curr.lng);
+      const speedKmh = (segMeters / 1000) / (dtMs / 3_600_000);
+      if (segMeters <= 10000 && speedKmh <= TrackingService.MAX_PLAUSIBLE_ROUTE_SPEED_KMH) {
+        computedMeters += segMeters;
       }
     }
     const serverDistanceKm = Number((computedMeters / 1000).toFixed(2));
@@ -639,36 +737,27 @@ export class TrackingService {
       await tx.checkpoint.deleteMany({ where: { sessionId: session.id } });
 
       // 3. Bulk insert Route Points
-      if (dto.routePoints && dto.routePoints.length > 0) {
-        const pointsData = dto.routePoints.map((pt) => ({
-          sessionId: session.id,
-          latitude: pt.lat,
-          longitude: pt.lng,
-          altitude: pt.alt ?? null,
-          speed: pt.speed ?? null,
-          accuracy: pt.accuracy ?? null,
-          timestamp: this.parseTimestamp(pt.ts),
-        }));
-
+      if (parsedRoutePoints.length > 0) {
         await tx.routePoint.createMany({
-          data: pointsData,
+          data: parsedRoutePoints.map((pt) => ({
+            sessionId: session.id,
+            latitude: pt.lat,
+            longitude: pt.lng,
+            altitude: pt.alt,
+            speed: pt.speed,
+            accuracy: pt.accuracy,
+            timestamp: pt.timestamp,
+          })),
         });
       }
 
       // 4. Bulk insert Checkpoints / Stops
-      if (dto.checkpoints && dto.checkpoints.length > 0) {
-        const checkpointsData = dto.checkpoints.map((cp, idx) => ({
-          sessionId: session.id,
-          latitude: cp.lat,
-          longitude: cp.lng,
-          arrivedAt: this.parseTimestamp(cp.arrivedAt),
-          departedAt: cp.departedAt ? this.parseTimestamp(cp.departedAt) : null,
-          pointIndex: cp.index ?? idx,
-          notes: cp.notes ?? null,
-        }));
-
+      if (parsedCheckpoints.length > 0) {
         await tx.checkpoint.createMany({
-          data: checkpointsData,
+          data: parsedCheckpoints.map((cp) => ({
+            sessionId: session.id,
+            ...cp,
+          })),
         });
       }
 

@@ -26,20 +26,12 @@ import {
   consumeChallengeNonce,
   verifySignedDeviceProof,
 } from '../common/utils/device-attestation.util';
+import {
+  getHighestRoleRank,
+  assertCanManageTargetAccount,
+} from '../common/utils/role-rank.util';
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
-
-const ROLE_RANK: Record<string, number> = {
-  EMPLOYEE: 1,
-  HR_MANAGER: 2,
-  HR_ADMIN: 3,
-  SUPER_ADMIN: 4,
-};
-
-function getHighestRoleRank(roles: string[] = [], isSuperAdmin = false): number {
-  if (isSuperAdmin) return ROLE_RANK.SUPER_ADMIN;
-  return roles.reduce((max, r) => Math.max(max, ROLE_RANK[r] ?? 0), 0);
-}
 
 @Injectable()
 export class EmployeesService {
@@ -90,15 +82,7 @@ export class EmployeesService {
     caller: AuthenticatedUser,
     actionLabel: string,
   ) {
-    const isSuperAdmin = Boolean(caller.isSuperAdmin || caller.roles?.includes('SUPER_ADMIN'));
-    if (isSuperAdmin || !targetEmployee?.user) return;
-    const targetRoles = (targetEmployee.user.roles || []).map((r) => r.role.name.toString());
-    if (
-      getHighestRoleRank(targetRoles, Boolean(targetEmployee.user.isSuperAdmin)) >=
-      getHighestRoleRank(caller.roles, isSuperAdmin)
-    ) {
-      throw new ForbiddenException(`You cannot ${actionLabel} an account with equal or higher privileges`);
-    }
+    assertCanManageTargetAccount(targetEmployee, caller, actionLabel);
   }
 
   private async resolveReportingManagerId(
