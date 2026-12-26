@@ -91,7 +91,7 @@ export class TrackingService {
   /**
    * Parse numeric timestamp (epoch ms) or ISO string to Date object
    */
-  private static readonly MIN_VALID_TIMESTAMP_MS = Date.UTC(2024, 0, 1);
+  private static readonly MAX_OFFLINE_SYNC_AGE_MS = 24 * 60 * 60 * 1000;
   private static readonly MAX_FUTURE_TIMESTAMP_SKEW_MS = 5 * 60 * 1000;
   private static readonly MAX_PLAUSIBLE_ROUTE_SPEED_KMH = 150;
 
@@ -124,10 +124,11 @@ export class TrackingService {
     if (Number.isNaN(ms)) {
       throw new BadRequestException(`Invalid ${fieldName}`);
     }
-    if (ms < TrackingService.MIN_VALID_TIMESTAMP_MS) {
-      throw new BadRequestException(`${fieldName} cannot be earlier than 2024-01-01`);
+    const now = Date.now();
+    if (ms < now - TrackingService.MAX_OFFLINE_SYNC_AGE_MS) {
+      throw new BadRequestException(`${fieldName} cannot be older than 24 hours`);
     }
-    if (ms > Date.now() + TrackingService.MAX_FUTURE_TIMESTAMP_SKEW_MS) {
+    if (ms > now + TrackingService.MAX_FUTURE_TIMESTAMP_SKEW_MS) {
       throw new BadRequestException(`${fieldName} cannot be in the future`);
     }
     return parsed;
@@ -681,7 +682,8 @@ export class TrackingService {
       };
     });
 
-    // Compute route distance server-side counting only plausible-speed hops (<= 150 km/h and <= 10 km)
+    // Compute route distance server-side counting only plausible-speed hops (<= 150 km/h and <= 10 km),
+    // and cap total session distance by session elapsed duration * 150 km/h and 24h cumulative budget
     let computedMeters = 0;
     for (let i = 1; i < parsedRoutePoints.length; i++) {
       const prev = parsedRoutePoints[i - 1];
@@ -696,7 +698,33 @@ export class TrackingService {
         computedMeters += segMeters;
       }
     }
-    const serverDistanceKm = Number((computedMeters / 1000).toFixed(2));
+    const effectiveEndMs = Math.min(
+      endTime?.getTime() ?? parsedRoutePoints[parsedRoutePoints.length - 1]?.timestamp.getTime() ?? Date.now(),
+      Date.now(),
+    );
+    const sessionDurationHours = Math.max(0, (effectiveEndMs - startTime.getTime()) / 3_600_000);
+    const maxSessionKm = Math.max(0.5, sessionDurationHours * TrackingService.MAX_PLAUSIBLE_ROUTE_SPEED_KMH);
+    const rawSessionKm = computedMeters / 1000;
+
+    // Also cap cumulative distance synced in the rolling 24h window across separate sessions
+    const otherRecentSessions = await this.prisma.trackingSession.findMany?.({
+      where: {
+        userId: user.id,
+        id: { not: dto.id },
+        startTime: { gte: new Date(Date.now() - TrackingService.MAX_OFFLINE_SYNC_AGE_MS) },
+      },
+      select: { distanceKm: true },
+    });
+    const usedRecentKm = Array.isArray(otherRecentSessions)
+      ? otherRecentSessions.reduce((sum, s) => sum + Number(s.distanceKm || 0), 0)
+      : 0;
+    const remaining24hBudgetKm = Math.max(
+      0,
+      24 * TrackingService.MAX_PLAUSIBLE_ROUTE_SPEED_KMH - usedRecentKm,
+    );
+    const serverDistanceKm = Number(
+      Math.min(rawSessionKm, maxSessionKm, remaining24hBudgetKm).toFixed(2),
+    );
 
     return this.prisma.$transaction(async (tx) => {
       const existingSession = await tx.trackingSession.findUnique({
@@ -772,6 +800,15 @@ export class TrackingService {
     });
   }
 
+  private getReportingSource(
+    session?: { createdAt?: Date | string | null; startTime?: Date | string | null } | null,
+  ): 'DEVICE_REPORTED' | 'LIVE' {
+    if (!session?.createdAt || !session?.startTime) return 'LIVE';
+    const syncDelayMs =
+      new Date(session.createdAt).getTime() - new Date(session.startTime).getTime();
+    return syncDelayMs > 15 * 60 * 1000 ? 'DEVICE_REPORTED' : 'LIVE';
+  }
+
   /**
    * Get all tracking sessions for a user or all users (HR view)
    */
@@ -819,7 +856,10 @@ export class TrackingService {
       take: 50,
     });
 
-    return sessions;
+    return sessions.map((s: any) => ({
+      ...s,
+      reportingSource: this.getReportingSource(s),
+    }));
   }
 
   /**
@@ -1263,14 +1303,24 @@ export class TrackingService {
     const hasCheckpoints = Boolean(session && session.checkpoints && session.checkpoints.length > 0);
     const hasRoutePoints = Boolean(session && session.routePoints && session.routePoints.length > 0);
 
-    let tripSummary = {
+    let tripSummary: {
+      title: string;
+      totalPlaces: number;
+      totalDistanceKm: number;
+      totalDurationText: string;
+      startTime: string | null;
+      endTime: string | null;
+      hasTravelData: boolean;
+      reportingSource?: 'DEVICE_REPORTED' | 'LIVE';
+    } = {
       title: `Field Mission Route • ${targetDate.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}`,
       totalPlaces: 0,
       totalDistanceKm: 0,
       totalDurationText: '0 min',
-      startTime: null as string | null,
-      endTime: null as string | null,
+      startTime: null,
+      endTime: null,
       hasTravelData: false,
+      reportingSource: session ? this.getReportingSource(session) : undefined,
     };
 
     const timezone = employee.officeLocation?.timezone || 'Asia/Kolkata';
@@ -1443,6 +1493,7 @@ export class TrackingService {
         startTime: firstTime,
         endTime: lastTime,
         hasTravelData: true,
+        reportingSource: this.getReportingSource(session),
       };
     } else {
       // ZERO DUMMY DATA: Return empty travel arrays and real live location status

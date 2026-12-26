@@ -123,24 +123,32 @@ export class OfficesService {
       throw new ConflictException(`Office location with code "${dto.code}" already exists in this company`);
     }
 
-    const office = await this.prisma.officeLocation.create({
-      data: {
-        companyId: targetCompanyId,
-        name: dto.name,
-        code: dto.code,
-        address: dto.address,
-        latitude: dto.latitude,
-        longitude: dto.longitude,
-        radiusMeters: dto.radiusMeters || 50,
-        timezone: dto.timezone || 'Asia/Kolkata',
-        isActive: dto.isActive !== undefined ? dto.isActive : true,
-        attendanceValidationEnabled:
-          dto.attendanceValidationEnabled !== undefined
-            ? dto.attendanceValidationEnabled
-            : true,
-      },
-      include: { company: true },
-    });
+    let office: any;
+    try {
+      office = await this.prisma.officeLocation.create({
+        data: {
+          companyId: targetCompanyId,
+          name: dto.name,
+          code: dto.code,
+          address: dto.address,
+          latitude: dto.latitude,
+          longitude: dto.longitude,
+          radiusMeters: dto.radiusMeters || 50,
+          timezone: dto.timezone || 'Asia/Kolkata',
+          isActive: dto.isActive !== undefined ? dto.isActive : true,
+          attendanceValidationEnabled:
+            dto.attendanceValidationEnabled !== undefined
+              ? dto.attendanceValidationEnabled
+              : true,
+        },
+        include: { company: true },
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        throw new ConflictException(`Office location with code "${dto.code}" already exists in this company`);
+      }
+      throw err;
+    }
 
     return {
       ...office,

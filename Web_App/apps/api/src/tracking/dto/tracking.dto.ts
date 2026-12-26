@@ -20,7 +20,7 @@ import {
 import { Type } from 'class-transformer';
 import { WorkLocationType } from '@prisma/client';
 
-const MIN_VALID_TRACKING_TS_MS = Date.UTC(2024, 0, 1);
+const MAX_OFFLINE_SYNC_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 @ValidatorConstraint({ name: 'IsValidTrackingTimestamp', async: false })
@@ -44,11 +44,12 @@ export class IsValidTrackingTimestampConstraint implements ValidatorConstraintIn
     }
     const ms = parsed.getTime();
     if (Number.isNaN(ms)) return false;
-    return ms >= MIN_VALID_TRACKING_TS_MS && ms <= Date.now() + MAX_FUTURE_SKEW_MS;
+    const now = Date.now();
+    return ms >= now - MAX_OFFLINE_SYNC_AGE_MS && ms <= now + MAX_FUTURE_SKEW_MS;
   }
 
   defaultMessage(args: ValidationArguments): string {
-    return `${args.property} must be a valid timestamp between 2024-01-01 and current time`;
+    return `${args.property} must be a valid timestamp within the last 24 hours`;
   }
 }
 

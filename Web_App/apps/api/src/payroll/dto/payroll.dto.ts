@@ -366,6 +366,17 @@ export class FinalizeAllPayrollDto {
   @IsOptional()
   @IsString()
   companyId?: string;
+
+  @ApiProperty({
+    required: false,
+    type: [String],
+    description: 'Optional employee IDs or employee codes to explicitly exclude from this run (logged in audit)',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsString({ each: true })
+  skipEmployeeIds?: string[];
 }
 
 export class ReopenPayrollPeriodDto {

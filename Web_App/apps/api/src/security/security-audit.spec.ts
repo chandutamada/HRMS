@@ -2933,4 +2933,151 @@ describe('Security Audit Regression Suite (#1 - #16)', () => {
     ).rejects.toThrow(ConflictException);
     expect(dupOfficePrisma.officeLocation.create).not.toHaveBeenCalled();
   });
+
+  // #18 Sync recency window + 24h cumulative cap, DEVICE_REPORTED provenance, mid-month exit payroll & skipEmployeeIds, and office create P2002 race
+  it('#18 rejects backdated >24h tracking syncs, enforces 24h cumulative distance budget, tags DEVICE_REPORTED sessions, pro-rates mid-month exits, supports skipEmployeeIds, and maps P2002 to ConflictException', async () => {
+    const hrCaller: any = { id: 'hr-1', email: 'hr@co.com', companyId: 'comp-1', isSuperAdmin: false, roles: ['HR_ADMIN'] };
+    const empCaller: any = { id: 'u-1', employeeId: 'emp-1', companyId: 'comp-1', roles: ['EMPLOYEE'] };
+
+    // 1) Backdated 2024-02-01 session rejected at both DTO and service layers (prevents bypassing 150 km/h cap)
+    const oldBackdateDto = plainToInstance(SessionSyncRequestDto, {
+      id: 'sess-old',
+      startTime: '2024-02-01T08:00:00Z',
+      endTime: '2024-02-01T18:00:00Z',
+      routePoints: [{ lat: 17.7, lng: 83.3, ts: '2024-02-01T08:00:00Z' }],
+      checkpoints: [],
+    });
+    expect((await validate(oldBackdateDto)).length).toBeGreaterThan(0);
+
+    const nowMs = Date.now();
+    const recentTrackPrisma: any = {
+      employee: { findUnique: jest.fn().mockResolvedValue({ id: 'emp-1', companyId: 'comp-1' }) },
+      trackingSession: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([{ distanceKm: 3590 }]), // Almost full 24h budget (3600 km) already used
+        upsert: jest.fn(async ({ create }: any) => ({ id: create.id, distanceKm: create.distanceKm })),
+      },
+      routePoint: { deleteMany: jest.fn(), createMany: jest.fn() },
+      checkpoint: { deleteMany: jest.fn(), createMany: jest.fn() },
+      $transaction: jest.fn(async (cb: any) => cb(recentTrackPrisma)),
+    };
+    const trackSvc = new TrackingService(recentTrackPrisma);
+
+    await expect(
+      trackSvc.syncSession(
+        {
+          id: 'sess-2024',
+          startTime: '2024-02-01T08:00:00Z',
+          endTime: '2024-02-01T18:00:00Z',
+          routePoints: [],
+          checkpoints: [],
+        },
+        empCaller,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 2) Cumulative 24h budget caps remaining session distance to <= 10 km when 3590 km already synced
+    const cappedRes = await trackSvc.syncSession(
+      {
+        id: 'sess-cap',
+        startTime: nowMs - 2 * 3600_000,
+        endTime: nowMs - 10_000,
+        routePoints: [
+          { lat: 17.7, lng: 83.3, ts: nowMs - 2 * 3600_000 },
+          { lat: 17.789, lng: 83.3, ts: nowMs - 1.5 * 3600_000 }, // ~9.9 km
+          { lat: 17.878, lng: 83.3, ts: nowMs - 1.0 * 3600_000 }, // +9.9 km = 19.8 km, but only 10 km left in 24h budget
+        ],
+        checkpoints: [],
+      },
+      empCaller,
+    );
+    expect(cappedRes.distanceKm).toBeLessThanOrEqual(10);
+
+    // 2b) Late offline sync (>15m between startTime and server createdAt) is labeled DEVICE_REPORTED in getSessions
+    recentTrackPrisma.trackingSession.findMany.mockResolvedValueOnce([
+      {
+        id: 'sess-late',
+        startTime: new Date(nowMs - 3 * 3600_000),
+        createdAt: new Date(nowMs),
+      },
+    ]);
+    const sessionsList: any[] = await trackSvc.getSessions(empCaller);
+    expect(sessionsList[0].reportingSource).toBe('DEVICE_REPORTED');
+
+    // 3) & 5) finalizeAllPayroll includes mid-month RESIGNED employee (pro-rated up to exitDate) and skips skipEmployeeIds with audit entry
+    const exitPayrollPrisma: any = {
+      payrollPeriod: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({ id: 'pp-oct', status: 'FINALIZED' }),
+      },
+      employee: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'emp-resigned',
+            employeeCode: 'RES1',
+            userId: 'u-res1',
+            employmentStatus: 'RESIGNED',
+            exitDate: new Date('2026-10-15T00:00:00.000Z'),
+            salaryStructures: [
+              { basicSalary: 31000, hra: 0, conveyance: 0, medicalAllowance: 0, specialAllowance: 0, otherAllowances: 0, epfEmployee: 0, professionalTax: 0, tdsMonthly: 0 },
+            ],
+            payrollRecords: [],
+            attendanceRecords: [],
+          },
+          {
+            id: 'emp-intern',
+            employeeCode: 'INT1',
+            userId: 'u-int1',
+            employmentStatus: 'FULL_TIME',
+            exitDate: null,
+            salaryStructures: [], // Intentionally has no salary structure, excluded via skipEmployeeIds
+            payrollRecords: [],
+            attendanceRecords: [],
+          },
+        ]),
+      },
+      payrollRecord: {
+        create: jest.fn(async ({ data }: any) => ({ id: 'pr-res1', ...data })),
+      },
+      payrollLineItem: { createMany: jest.fn() },
+      notification: { create: jest.fn() },
+      auditLog: { create: jest.fn().mockResolvedValue({ id: 'aud-fin' }) },
+      $transaction: jest.fn(async (cb: any) => cb(exitPayrollPrisma)),
+    };
+    const payrollRes = await new PayrollService(exitPayrollPrisma).finalizeAllPayroll(
+      { year: 2026, month: 10, skipEmployeeIds: ['INT1'] } as any,
+      hrCaller,
+    );
+    expect(payrollRes.finalizedEmployees).toBe(1);
+    expect(exitPayrollPrisma.payrollRecord.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          employeeId: 'emp-resigned',
+          payableDays: 15,
+          basicEarnings: 15000, // 31000 * (15 / 31)
+        }),
+      }),
+    );
+    expect(exitPayrollPrisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          afterJson: expect.stringContaining('"skippedEmployeeIds":["INT1"]'),
+        }),
+      }),
+    );
+
+    // 4) Concurrent office create P2002 race returns 409 ConflictException
+    const raceOfficePrisma: any = {
+      officeLocation: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockRejectedValue({ code: 'P2002' }),
+      },
+    };
+    await expect(
+      new OfficesService(raceOfficePrisma).create(
+        { name: 'Race Office', code: 'RACE1', latitude: 17.7, longitude: 83.3 } as any,
+        hrCaller,
+      ),
+    ).rejects.toThrow(ConflictException);
+  });
 });

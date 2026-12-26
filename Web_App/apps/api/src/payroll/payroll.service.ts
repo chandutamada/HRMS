@@ -1500,11 +1500,21 @@ export class PayrollService {
         throw new ConflictException(`Payroll period ${month}/${year} is already FINALIZED`);
       }
 
-      // 1. Validate active employees and salary structures BEFORE locking the period as FINALIZED
-      const employees = await tx.employee.findMany({
+      // 1. Validate eligible employees (active OR exited during this payroll period) BEFORE locking the period
+      const allCandidateEmployees = await tx.employee.findMany({
         where: {
           companyId: targetCompanyId,
-          employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] },
+          OR: [
+            { employmentStatus: { in: ['FULL_TIME', 'PROBATION', 'CONTRACT'] } },
+            {
+              employmentStatus: { in: ['RESIGNED', 'TERMINATED'] },
+              exitDate: { gte: startDate, lte: endDate },
+            },
+            {
+              employmentStatus: { in: ['RESIGNED', 'TERMINATED'] },
+              attendanceRecords: { some: { date: { gte: startDate, lte: endDate } } },
+            },
+          ],
         },
         include: {
           salaryStructures: {
@@ -1526,9 +1536,16 @@ export class PayrollService {
         },
       });
 
+      const skipSet = new Set(
+        (dto.skipEmployeeIds || []).map((val) => val.trim()).filter(Boolean),
+      );
+      const employees = allCandidateEmployees.filter(
+        (emp: any) => !skipSet.has(emp.id) && !skipSet.has(emp.employeeCode),
+      );
+
       if (employees.length === 0) {
         throw new BadRequestException(
-          `Cannot finalize payroll period ${month}/${year}: no active employees found`,
+          `Cannot finalize payroll period ${month}/${year}: no eligible employees found`,
         );
       }
 
@@ -1589,33 +1606,41 @@ export class PayrollService {
           }
           finalizedCount += 1;
         } else {
-          // Never fabricate default ₹50,000 salaries for employees without an active salary structure
           const salary = emp.salaryStructures[0];
           if (!salary) {
             continue;
           }
 
-          const basic = Number(salary.basicSalary);
-          const hra = Number(salary.hra);
-          const conveyance = Number(salary.conveyance);
-          const medical = Number(salary.medicalAllowance);
-          const special = Number(salary.specialAllowance);
-          const other = Number(salary.otherAllowances);
+          // Pro-rate mid-month resigned/terminated employees up to their exitDate
+          const isExitedInPeriod =
+            ['RESIGNED', 'TERMINATED'].includes(String((emp as any).employmentStatus)) &&
+            (emp as any).exitDate;
+          const exitDay = isExitedInPeriod
+            ? Math.min(totalDaysInMonth, Math.max(1, new Date((emp as any).exitDate).getUTCDate()))
+            : totalDaysInMonth;
+          const prorationFactor = totalDaysInMonth > 0 ? exitDay / totalDaysInMonth : 1;
+
+          const basic = Math.round(Number(salary.basicSalary) * prorationFactor);
+          const hra = Math.round(Number(salary.hra) * prorationFactor);
+          const conveyance = Math.round(Number(salary.conveyance) * prorationFactor);
+          const medical = Math.round(Number(salary.medicalAllowance) * prorationFactor);
+          const special = Math.round(Number(salary.specialAllowance) * prorationFactor);
+          const other = Math.round(Number(salary.otherAllowances) * prorationFactor);
           const allowances = hra + conveyance + medical + special + other;
           const gross = basic + allowances;
 
-          const epf = Number(salary.epfEmployee);
+          const epf = Math.round(Number(salary.epfEmployee) * prorationFactor);
           const pt = Number(salary.professionalTax);
           const tds = Number(salary.tdsMonthly);
 
           const absentDays = emp.attendanceRecords.filter(
             (a) => a.status === AttendanceStatus.ABSENT,
           ).length;
-          const perDay = totalDaysInMonth > 0 ? gross / totalDaysInMonth : 0;
+          const perDay = exitDay > 0 ? gross / exitDay : 0;
           const lopAmount = Math.round(perDay * absentDays);
           const totalDeductions = epf + pt + tds + lopAmount;
           const net = Math.max(0, gross - totalDeductions);
-          const payableDays = Math.max(0, totalDaysInMonth - absentDays);
+          const payableDays = Math.max(0, exitDay - absentDays);
 
           const newRecord = await tx.payrollRecord.create({
             data: {
@@ -1685,8 +1710,15 @@ export class PayrollService {
           action: 'PAYROLL_ALL_FINALIZED',
           entityName: 'PayrollPeriod',
           entityId: payrollPeriod.id,
-          afterJson: JSON.stringify({ year, month, finalizedEmployees: finalizedCount }),
-          reason: 'Bulk payroll finalized and published by HR',
+          afterJson: JSON.stringify({
+            year,
+            month,
+            finalizedEmployees: finalizedCount,
+            skippedEmployeeIds: Array.from(skipSet),
+          }),
+          reason: skipSet.size > 0
+            ? `Bulk payroll finalized and published by HR (skipped ${skipSet.size} employee(s))`
+            : 'Bulk payroll finalized and published by HR',
         },
       });
 
